@@ -36,3 +36,6 @@ out/
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated test files
+/tests/thumbnail.png
