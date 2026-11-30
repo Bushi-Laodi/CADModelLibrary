@@ -8,7 +8,7 @@ if errorlevel 1 (
 )
 
 pushd "%~dp0" || exit /b 1
-call conda run --no-capture-output -n AgentLearning python "tests\test.py"
+call conda run --no-capture-output -n AgentLearning python "tests\manual\test.py"
 set "result=%errorlevel%"
 popd
 exit /b %result%

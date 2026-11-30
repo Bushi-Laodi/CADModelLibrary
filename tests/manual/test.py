@@ -22,7 +22,7 @@ from vtkmodules.qt.QVTKRenderWindowInteractor import (
 # 1. 读取 STL 模型
 # ==============================
 
-file_path = Path(__file__).parent / "test_sphere.stl"
+file_path = Path(__file__).resolve().parents[1] / "fixtures" / "test_sphere.stl"
 
 if not file_path.exists():
     raise FileNotFoundError(f"模型文件不存在：{file_path}")
@@ -167,7 +167,8 @@ window_to_image.Update()
 # 12. 保存 PNG 缩略图
 # ==============================
 
-output_path = Path(__file__).parent / "thumbnail.png"
+output_path = Path(__file__).resolve().parent / "generated" / "thumbnail.png"
+output_path.parent.mkdir(parents=True, exist_ok=True)
 
 writer = vtk.vtkPNGWriter()
 

@@ -39,3 +39,14 @@ Thumbs.db
 
 # Generated test files
 /tests/thumbnail.png
+/tests/manual/generated/
+
+# Python caches and packaging artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+/dist/
+
+# Worktree-local runtime data
+/data/

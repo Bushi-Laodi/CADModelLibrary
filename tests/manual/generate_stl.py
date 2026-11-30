@@ -11,7 +11,8 @@ mesh = o3d.geometry.TriangleMesh.create_sphere(
 mesh.compute_vertex_normals()
 
 # 设置保存路径
-file_path = Path(__file__).parent / "test_sphere.stl"
+file_path = Path(__file__).resolve().parent / "generated" / "test_sphere.stl"
+file_path.parent.mkdir(parents=True, exist_ok=True)
 
 # 保存 STL 文件
 success = o3d.io.write_triangle_mesh(
