@@ -179,49 +179,42 @@ class _RegisterThumbnailTask(QRunnable):
         self._next_id_fn = next_id_fn
 
     def run(self) -> None:
+        outcome = "succeeded"
+        error_message = ""
         try:
             try:
                 if self._shutdown_event.is_set():
-                    return
-                if self._cancel_event.is_set():
-                    self._deliver("register_cancelled", self._model_id, self._cancel_event)
-                    return
-
-                self._service.set_thumbnail(self._model_id, self._tmp_png)
-            except CadLibraryError as exc:
-                if self._shutdown_event.is_set():
-                    return
-                if self._cancel_event.is_set():
-                    self._deliver("register_cancelled", self._model_id, self._cancel_event)
+                    outcome = "shutdown"
+                elif self._cancel_event.is_set():
+                    outcome = "cancelled"
                 else:
-                    self._deliver(
-                        "register_failed", self._model_id, str(exc), self._cancel_event
-                    )
-                return
+                    self._service.set_thumbnail(self._model_id, self._tmp_png)
+            except CadLibraryError as exc:
+                outcome = "failed"
+                error_message = str(exc)
             except Exception:
                 logger.exception(
                     "Unexpected error registering thumbnail for model %d", self._model_id
                 )
-                if self._shutdown_event.is_set():
-                    return
-                if self._cancel_event.is_set():
-                    self._deliver("register_cancelled", self._model_id, self._cancel_event)
-                else:
-                    self._deliver(
-                        "register_failed",
-                        self._model_id,
-                        f"Failed to register thumbnail for model {self._model_id}.",
-                        self._cancel_event,
-                    )
-                return
+                outcome = "failed"
+                error_message = f"Failed to register thumbnail for model {self._model_id}."
             finally:
-                # Temp PNG belongs to this task once enqueued; always clean up.
+                # Temp PNG belongs to this task once enqueued; always clean up BEFORE
+                # delivering any terminal signal to the GUI thread.
                 _unlink_quietly(self._tmp_png)
 
-            if self._shutdown_event.is_set():
+            if self._shutdown_event.is_set() or outcome == "shutdown":
                 return
-            if self._cancel_event.is_set():
+            if self._cancel_event.is_set() or outcome == "cancelled":
                 self._deliver("register_cancelled", self._model_id, self._cancel_event)
+                return
+            if outcome == "failed":
+                self._deliver(
+                    "register_failed",
+                    self._model_id,
+                    error_message,
+                    self._cancel_event,
+                )
                 return
 
             self._deliver("register_succeeded", self._model_id, self._cancel_event)
@@ -611,25 +604,22 @@ class ThumbnailWorkflow(QObject):
                 return
 
             if not self._service_thread_safe:
+                reg_error: str | None = None
                 try:
                     self._service.set_thumbnail(model_id, tmp_png)
                 except CadLibraryError as exc:
-                    self._finish_request(model_id, cancel_event, "failed", str(exc))
-                    return
+                    reg_error = str(exc)
                 except Exception:
                     logger.exception(
                         "Unexpected error registering thumbnail for model %d", model_id
                     )
-                    self._finish_request(
-                        model_id,
-                        cancel_event,
-                        "failed",
-                        f"Failed to register thumbnail for model {model_id}.",
-                    )
-                    return
+                    reg_error = f"Failed to register thumbnail for model {model_id}."
                 finally:
                     _unlink_quietly(tmp_png)
-                self._finish_request(model_id, cancel_event, "finished", "")
+                if reg_error is not None:
+                    self._finish_request(model_id, cancel_event, "failed", reg_error)
+                else:
+                    self._finish_request(model_id, cancel_event, "finished", "")
                 return
 
             with self._accounting_lock:
