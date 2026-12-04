@@ -31,3 +31,12 @@ class RepositoryError(CadLibraryError):
 
 class CadParseError(CadLibraryError):
     """A CAD file could not be processed."""
+
+
+class VersionControlError(CadLibraryError):
+    """A P6 service failure with a machine-readable code and display message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
