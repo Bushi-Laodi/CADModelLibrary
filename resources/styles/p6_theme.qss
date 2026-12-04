@@ -1,0 +1,234 @@
+/* P6 Project Version Control light theme aligned with docs/P6/p6-ui-mockup.html */
+
+QWidget#P6Workspace {
+    background-color: #ffffff;
+    color: #182535;
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+}
+
+QFrame#P6NavBar {
+    background-color: #f7f9fc;
+    border-bottom: 1px solid #e0e7ef;
+}
+
+QLabel#P6Breadcrumb {
+    color: #182535;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QLabel#P6BreadcrumbMuted {
+    color: #56677a;
+    font-size: 13px;
+}
+
+QLabel#P6PageTitle {
+    color: #182535;
+    font-size: 24px;
+    font-weight: 700;
+}
+
+QLabel#P6Subtitle {
+    color: #56677a;
+    font-size: 13px;
+}
+
+QPushButton#P6NavButton {
+    background-color: #f6f8fb;
+    border: 1px solid #d5dfeb;
+    border-radius: 6px;
+    padding: 6px 12px;
+    color: #182535;
+    font-weight: 500;
+}
+
+QPushButton#P6NavButton:hover {
+    background-color: #edf4ff;
+    border-color: #b4caf2;
+}
+
+QPushButton#P6NavButton:disabled {
+    background-color: #f4f6f9;
+    border-color: #e2e8f0;
+    color: #9aa7b8;
+}
+
+QPushButton#P6PrimaryButton {
+    background-color: #2356bf;
+    border: 1px solid #2356bf;
+    border-radius: 6px;
+    padding: 6px 14px;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+QPushButton#P6PrimaryButton:hover {
+    background-color: #1948a7;
+    border-color: #1948a7;
+}
+
+QPushButton#P6PrimaryButton:disabled {
+    background-color: #a9bee8;
+    border-color: #a9bee8;
+    color: #f4f7fc;
+}
+
+QFrame#P6ProjectCard {
+    background-color: #fbfcfe;
+    border: 1px solid #dae3ee;
+    border-radius: 10px;
+}
+
+QFrame#P6ProjectCard:hover {
+    background-color: #edf4ff;
+    border-color: #b4caf2;
+}
+
+QLabel#P6CardTitle {
+    color: #182535;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+QLabel#P6CardMeta {
+    color: #56677a;
+    font-size: 12px;
+}
+
+QLabel#P6BadgeAvailable {
+    background-color: #e6f5ec;
+    color: #145937;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#P6BadgeUnavailable {
+    background-color: #fce8e9;
+    color: #972d37;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#P6BadgeVersion {
+    background-color: #edf4ff;
+    color: #204ca5;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QFrame#P6OfflineBanner {
+    background-color: #fff6f6;
+    border: 1px solid #f2c6c9;
+    border-radius: 8px;
+}
+
+QLabel#P6OfflineBannerText {
+    color: #972d37;
+    font-size: 12px;
+}
+
+QFrame#P6HistoryContainer {
+    background-color: #ffffff;
+    border: 1px solid #dbe4ee;
+    border-radius: 10px;
+}
+
+QFrame#P6HistoryHeader {
+    background-color: #f3f6fa;
+    border-bottom: 1px solid #e0e7ef;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+}
+
+QFrame#P6CommitCard {
+    background-color: #ffffff;
+    border-bottom: 1px solid #e0e7ef;
+}
+
+QPushButton#P6CommitHeader {
+    background-color: transparent;
+    border: none;
+    text-align: left;
+    padding: 10px 14px;
+}
+
+QPushButton#P6CommitHeader:hover {
+    background-color: #f3f7ff;
+}
+
+QPushButton#P6CommitHeader[expanded="true"] {
+    background-color: #f3f7ff;
+}
+
+QLabel#P6PillAdded {
+    background-color: #e6f5ec;
+    color: #145937;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#P6PillModified {
+    background-color: #fff0d4;
+    color: #744600;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#P6PillDeleted {
+    background-color: #fce8e9;
+    color: #972d37;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QTreeWidget#P6ChangeTree {
+    background-color: #fbfcfe;
+    border: 1px solid #e6edf5;
+    border-radius: 6px;
+    padding: 4px;
+    color: #182535;
+}
+
+QTreeWidget#P6ChangeTree::item {
+    padding: 3px 4px;
+}
+
+QTreeWidget#P6ChangeTree::item:selected {
+    background-color: #e4efff;
+    color: #182535;
+}
+
+QFrame#P6PreviewPanel {
+    background-color: #f7f9fc;
+    border: 1px solid #dbe4ee;
+    border-radius: 10px;
+}
+
+QFrame#P6PreviewCanvas {
+    background-color: #eef3f9;
+    border: 1px dashed #c2d0e0;
+    border-radius: 8px;
+}
+
+QLabel#P6ErrorText {
+    color: #972d37;
+    font-size: 13px;
+}
+
+QFrame#P6StatusFooter {
+    background-color: #f7f9fc;
+    border-top: 1px solid #e0e7ef;
+}

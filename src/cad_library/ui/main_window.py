@@ -7,7 +7,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPixmap, QShowEvent
@@ -15,6 +15,8 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
@@ -25,6 +27,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QToolBar,
@@ -39,10 +42,13 @@ from cad_library.contracts import (
     ModelRecord,
     ModelServicePort,
     SearchQuery,
+    VersionControlPort,
 )
 from cad_library.exceptions import CadLibraryError, DuplicateModelError
 from cad_library.ui.dialogs import ModelMetadataDialog
 from cad_library.ui.thumbnail_workflow import ThumbnailWorkflow
+from cad_library.ui.version_control.mock_service import MockVersionControlService
+from cad_library.ui.version_control.workspace import VersionControlWorkspace
 from cad_library.ui.widgets.model_preview import ModelPreviewWidget
 
 logger = logging.getLogger(__name__)
@@ -172,6 +178,8 @@ class MainWindow(QMainWindow):
         self._shutdown_emitted: bool = False
         self._preview_shutdown_done: bool = False
         self._workflow_shutdown_done: bool = False
+        self._vc_shutdown_done: bool = False
+        self._active_module: Literal["library", "version_control"] = "library"
 
         self._accounting_lock = threading.Lock()
         self._next_id: int = 0
@@ -222,6 +230,44 @@ class MainWindow(QMainWindow):
     @property
     def categories(self) -> list[Category]:
         return list(self._categories)
+
+    @property
+    def active_module(self) -> Literal["library", "version_control"]:
+        return self._active_module
+
+    @property
+    def version_control_workspace(self) -> VersionControlWorkspace:
+        return self._vc_workspace
+
+    def set_version_control_service(self, service: VersionControlPort) -> None:
+        """Replace the P6 VersionControlPort backing the version control page."""
+        if self._is_closing or self._shutdown_completed:
+            return
+        old_workspace = self._vc_workspace
+        new_workspace = VersionControlWorkspace(service, self._module_stack)
+        self._module_stack.removeWidget(old_workspace)
+        self._module_stack.addWidget(new_workspace)
+        self._vc_workspace = new_workspace
+        old_workspace.begin_shutdown()
+        old_workspace.deleteLater()
+        if self._active_module == "version_control":
+            self._module_stack.setCurrentWidget(self._vc_workspace)
+            self._vc_workspace.ensure_loaded()
+
+    def show_module(self, module: Literal["library", "version_control"]) -> None:
+        """Switch between P5 model library and P6 project version control."""
+        if self._is_closing or self._shutdown_completed:
+            return
+        self._active_module = module
+        is_library = module == "library"
+        self._nav_library_btn.setChecked(is_library)
+        self._nav_vc_btn.setChecked(not is_library)
+        self._toolbar.setVisible(is_library)
+        if is_library:
+            self._module_stack.setCurrentWidget(self._library_page)
+        else:
+            self._module_stack.setCurrentWidget(self._vc_workspace)
+            self._vc_workspace.ensure_loaded()
 
     # ------------------------------------------------------------------ UI setup
 
@@ -338,7 +384,64 @@ class MainWindow(QMainWindow):
         splitter.addWidget(middle_panel)
         splitter.addWidget(right_panel)
         splitter.setSizes([180, 500, 520])
-        self.setCentralWidget(splitter)
+        self._library_page = splitter
+
+        # Application shell: top module navigation + independent P5/P6 pages
+        central = QWidget(self)
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+
+        self._module_nav = QFrame(central)
+        self._module_nav.setStyleSheet(
+            "QFrame { background-color: #f2f5fa; border-bottom: 1px solid #d7e1ed; }"
+            "QPushButton { background: transparent; border: 1px solid transparent;"
+            " border-radius: 6px; padding: 6px 14px; color: #314459; font-weight: 600; }"
+            "QPushButton:hover { background-color: #e6effc; color: #182535; }"
+            "QPushButton:checked { background-color: #2356bf; color: #ffffff; }"
+        )
+        nav_layout = QHBoxLayout(self._module_nav)
+        nav_layout.setContentsMargins(14, 7, 14, 7)
+        nav_layout.setSpacing(8)
+
+        brand_badge = QLabel("CL", self._module_nav)
+        brand_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_badge.setFixedSize(26, 26)
+        brand_badge.setStyleSheet(
+            "background-color: #2356bf; color: #ffffff; border-radius: 6px;"
+            " font-weight: 700; font-size: 11px;"
+        )
+        nav_layout.addWidget(brand_badge)
+
+        brand_title = QLabel("CADModelLibrary", self._module_nav)
+        brand_title.setStyleSheet("color: #182535; font-weight: 700; margin-right: 12px;")
+        nav_layout.addWidget(brand_title)
+
+        self._nav_library_btn = QPushButton("模型库", self._module_nav)
+        self._nav_library_btn.setCheckable(True)
+        self._nav_library_btn.setChecked(True)
+        self._nav_library_btn.clicked.connect(lambda: self.show_module("library"))
+        nav_layout.addWidget(self._nav_library_btn)
+
+        self._nav_vc_btn = QPushButton("工程版本管理", self._module_nav)
+        self._nav_vc_btn.setCheckable(True)
+        self._nav_vc_btn.setChecked(False)
+        self._nav_vc_btn.clicked.connect(lambda: self.show_module("version_control"))
+        nav_layout.addWidget(self._nav_vc_btn)
+
+        nav_layout.addStretch(1)
+        central_layout.addWidget(self._module_nav)
+
+        self._module_stack = QStackedWidget(central)
+        self._vc_workspace = VersionControlWorkspace(
+            MockVersionControlService(), self._module_stack
+        )
+        self._module_stack.addWidget(self._library_page)
+        self._module_stack.addWidget(self._vc_workspace)
+        self._module_stack.setCurrentWidget(self._library_page)
+        central_layout.addWidget(self._module_stack, stretch=1)
+
+        self.setCentralWidget(central)
 
         self.statusBar().showMessage("就绪")
         self._populate_category_list([])
@@ -905,6 +1008,7 @@ class MainWindow(QMainWindow):
         self._list_seq += 1
         self._categories_seq += 1
         self._toolbar.setEnabled(False)
+        self._module_nav.setEnabled(False)
         self._category_list.setEnabled(False)
         self._model_table.setEnabled(False)
         self._new_category_btn.setEnabled(False)
@@ -912,6 +1016,7 @@ class MainWindow(QMainWindow):
 
         self._preview_shutdown_done = self._preview.state == "shutdown"
         self._workflow_shutdown_done = self._thumbnail_workflow.is_shutdown
+        self._vc_shutdown_done = self._vc_workspace.is_shutdown
 
         if not self._preview_shutdown_done:
             self._preview.shutdown_finished.connect(
@@ -925,6 +1030,12 @@ class MainWindow(QMainWindow):
             )
             self._thumbnail_workflow.begin_shutdown()
 
+        if not self._vc_shutdown_done:
+            self._vc_workspace.shutdown_finished.connect(
+                self._on_vc_shutdown_finished, Qt.ConnectionType.QueuedConnection
+            )
+            self._vc_workspace.begin_shutdown()
+
         if not self._shutdown_timer.isActive():
             self._shutdown_timer.start()
         QTimer.singleShot(0, self._poll_shutdown)
@@ -937,11 +1048,19 @@ class MainWindow(QMainWindow):
         self._workflow_shutdown_done = True
         QTimer.singleShot(0, self._poll_shutdown)
 
+    def _on_vc_shutdown_finished(self) -> None:
+        self._vc_shutdown_done = True
+        QTimer.singleShot(0, self._poll_shutdown)
+
     def _poll_shutdown(self) -> None:
         if not self._is_closing or self._shutdown_completed:
             return
 
-        if not self._preview_shutdown_done or not self._workflow_shutdown_done:
+        if (
+            not self._preview_shutdown_done
+            or not self._workflow_shutdown_done
+            or not self._vc_shutdown_done
+        ):
             return
 
         if not self._service_pool.waitForDone(0):
@@ -972,6 +1091,10 @@ class MainWindow(QMainWindow):
             (
                 self._thumbnail_workflow.shutdown_finished,
                 self._on_workflow_shutdown_finished,
+            ),
+            (
+                self._vc_workspace.shutdown_finished,
+                self._on_vc_shutdown_finished,
             ),
         ):
             try:
