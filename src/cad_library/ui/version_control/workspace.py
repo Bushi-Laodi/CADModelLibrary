@@ -1,0 +1,254 @@
+"""Top-level P6 project version control workspace integrating list and detail views."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Literal
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QShowEvent
+from PyQt6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
+from cad_library.ui.version_control.controller import VersionControlController
+from cad_library.ui.version_control.project_list import ProjectListPage
+from cad_library.ui.version_control.project_page import ProjectVersionPage
+
+logger = logging.getLogger(__name__)
+
+WorkspaceView = Literal["list", "project"]
+
+
+def _load_p6_stylesheet() -> str:
+    qss_path = Path(__file__).resolve().parents[4] / "resources" / "styles" / "p6_theme.qss"
+    try:
+        if qss_path.is_file():
+            return qss_path.read_text(encoding="utf-8")
+    except OSError:
+        logger.warning("Could not read P6 stylesheet at %s", qss_path.name)
+    return ""
+
+
+class VersionControlWorkspace(QWidget):
+    """Self-contained P6 module widget hosted inside ``MainWindow``.
+
+    Owns its breadcrumb navigation bar, ``ProjectListPage``, ``ProjectVersionPage``,
+    status footer, and ``VersionControlController``.
+    """
+
+    shutdown_finished = pyqtSignal()
+
+    def __init__(
+        self,
+        service: VersionControlPort,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("P6Workspace")
+        stylesheet = _load_p6_stylesheet()
+        if stylesheet:
+            self.setStyleSheet(stylesheet)
+
+        self._controller = VersionControlController(service, parent=self)
+        self._current_view: WorkspaceView = "list"
+        self._initial_load_started: bool = False
+        self._projects_count: int = 0
+
+        self._build_ui()
+        self._connect_signals()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Breadcrumb navigation bar (aligned with p6-ui-mockup.html)
+        nav_bar = QFrame(self)
+        nav_bar.setObjectName("P6NavBar")
+        nav_layout = QHBoxLayout(nav_bar)
+        nav_layout.setContentsMargins(20, 10, 20, 10)
+        nav_layout.setSpacing(10)
+
+        self._back_btn = QPushButton("← 返回", nav_bar)
+        self._back_btn.setObjectName("P6NavButton")
+        self._back_btn.clicked.connect(self.show_project_list)
+        self._back_btn.hide()
+        nav_layout.addWidget(self._back_btn)
+
+        root_crumb = QLabel("工程版本管理", nav_bar)
+        root_crumb.setObjectName("P6Breadcrumb")
+        nav_layout.addWidget(root_crumb)
+
+        self._project_crumb = QLabel("", nav_bar)
+        self._project_crumb.setObjectName("P6BreadcrumbMuted")
+        self._project_crumb.hide()
+        nav_layout.addWidget(self._project_crumb)
+
+        nav_layout.addStretch(1)
+        layout.addWidget(nav_bar)
+
+        # Stacked content pages
+        self._stack = QStackedWidget(self)
+        self._project_list_page = ProjectListPage(self._stack)
+        self._project_page = ProjectVersionPage(self._stack)
+        self._stack.addWidget(self._project_list_page)
+        self._stack.addWidget(self._project_page)
+        layout.addWidget(self._stack, stretch=1)
+
+        # Subtle bottom status footer
+        footer = QFrame(self)
+        footer.setObjectName("P6StatusFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(20, 7, 20, 7)
+        self._footer_label = QLabel("就绪", footer)
+        self._footer_label.setObjectName("P6CardMeta")
+        footer_layout.addWidget(self._footer_label)
+        footer_layout.addStretch(1)
+        layout.addWidget(footer)
+
+    def _connect_signals(self) -> None:
+        self._project_list_page.project_selected.connect(self.open_project)
+        self._project_list_page.refresh_requested.connect(self.refresh_projects)
+
+        self._project_page.refresh_requested.connect(self.open_project)
+        self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
+        self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
+
+        self._controller.projects_loading.connect(self._on_projects_loading)
+        self._controller.projects_loaded.connect(self._on_projects_loaded)
+        self._controller.projects_failed.connect(self._on_projects_failed)
+
+        self._controller.project_loading.connect(self._on_project_loading)
+        self._controller.project_loaded.connect(self._on_project_loaded)
+        self._controller.project_failed.connect(self._on_project_failed)
+
+        self._controller.history_loaded.connect(self._on_history_loaded)
+        self._controller.history_failed.connect(self._on_history_failed)
+
+        self._controller.commit_detail_loading.connect(self._on_commit_detail_loading)
+        self._controller.commit_detail_loaded.connect(self._on_commit_detail_loaded)
+        self._controller.commit_detail_failed.connect(self._on_commit_detail_failed)
+
+        self._controller.shutdown_finished.connect(self.shutdown_finished)
+
+    # ------------------------------------------------------------ Public API
+
+    @property
+    def controller(self) -> VersionControlController:
+        return self._controller
+
+    @property
+    def project_list_page(self) -> ProjectListPage:
+        return self._project_list_page
+
+    @property
+    def project_page(self) -> ProjectVersionPage:
+        return self._project_page
+
+    @property
+    def current_view(self) -> WorkspaceView:
+        return self._current_view
+
+    @property
+    def is_shutdown(self) -> bool:
+        return self._controller.is_shutdown
+
+    def ensure_loaded(self) -> None:
+        if not self._initial_load_started:
+            self._initial_load_started = True
+            self.refresh_projects()
+
+    def refresh_projects(self) -> None:
+        self._controller.load_projects()
+
+    def show_project_list(self) -> None:
+        self._current_view = "list"
+        self._controller.leave_project()
+        self._back_btn.hide()
+        self._project_crumb.hide()
+        self._stack.setCurrentWidget(self._project_list_page)
+        self._footer_label.setText(f"{self._projects_count} 个工程")
+
+    def open_project(self, repo_id: str) -> None:
+        self._current_view = "project"
+        self._back_btn.show()
+        self._project_crumb.setText("› 正在加载...")
+        self._project_crumb.show()
+        self._stack.setCurrentWidget(self._project_page)
+        self._controller.open_project(repo_id)
+
+    def begin_shutdown(self) -> None:
+        self._controller.begin_shutdown()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.ensure_loaded()
+
+    # ------------------------------------------------------------ Controller slots
+
+    def _on_projects_loading(self) -> None:
+        self._project_list_page.show_loading()
+        if self._current_view == "list":
+            self._footer_label.setText("正在加载工程列表...")
+
+    def _on_projects_loaded(self, projects: list[ProjectRecord]) -> None:
+        self._projects_count = len(projects)
+        self._project_list_page.set_projects(projects)
+        if self._current_view == "list":
+            self._footer_label.setText(f"{self._projects_count} 个工程")
+
+    def _on_projects_failed(self, message: str) -> None:
+        self._project_list_page.show_error(message)
+        if self._current_view == "list":
+            self._footer_label.setText(f"加载失败：{message}")
+
+    def _on_project_loading(self, repo_id: str) -> None:
+        self._project_page.show_loading(repo_id)
+        if self._current_view == "project":
+            self._footer_label.setText("正在加载工程详情与提交历史...")
+
+    def _on_project_loaded(self, project: ProjectRecord) -> None:
+        self._project_page.set_project(project)
+        self._project_crumb.setText(f"› {project.name}")
+        status_note = "" if project.workspace_status == "AVAILABLE" else " · 工程目录不可用"
+        self._footer_label.setText(
+            f"{project.name} · 当前版本 V{project.version_number}{status_note}"
+        )
+
+    def _on_project_failed(self, _repo_id: str, message: str) -> None:
+        self._project_page.show_project_error(message)
+        self._footer_label.setText(f"工程加载失败：{message}")
+
+    def _on_history_loaded(self, repo_id: str, commits: list[CommitRecord]) -> None:
+        self._project_page.set_history(repo_id, commits)
+
+    def _on_history_failed(self, _repo_id: str, message: str) -> None:
+        self._project_page.show_history_error(message)
+
+    def _on_commit_expand_requested(self, repo_id: str, commit_id: str) -> None:
+        self._controller.load_commit_detail(repo_id, commit_id, force=False)
+
+    def _on_commit_retry_requested(self, repo_id: str, commit_id: str) -> None:
+        self._controller.load_commit_detail(repo_id, commit_id, force=True)
+
+    def _on_commit_detail_loading(self, _repo_id: str, commit_id: str) -> None:
+        self._project_page.set_commit_loading(commit_id)
+
+    def _on_commit_detail_loaded(
+        self, _repo_id: str, commit_id: str, detail: CommitDetail
+    ) -> None:
+        self._project_page.set_commit_detail(commit_id, detail)
+
+    def _on_commit_detail_failed(
+        self, _repo_id: str, commit_id: str, message: str
+    ) -> None:
+        self._project_page.set_commit_error(commit_id, message)
