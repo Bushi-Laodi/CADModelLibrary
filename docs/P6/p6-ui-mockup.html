@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>工程版本管理 · CADModelLibrary</title>
+  <style>
+    :root { color-scheme: light; font: 15px/1.5 'Segoe UI', 'Microsoft YaHei', sans-serif; color: #182535; background: #e9eef4; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: clamp(0px, 4vw, 56px); }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    button:focus-visible, summary:focus-visible { outline: 2px solid #275ed0; outline-offset: 3px; }
+    .window { max-width: 1120px; margin: auto; min-height: 690px; border: 1px solid #cad5e3; border-radius: 16px; overflow: hidden; background: #fff; box-shadow: 0 18px 48px #263d5d20; }
+    .titlebar, .toolbar, .footer { display: flex; align-items: center; gap: 12px; padding: 12px 22px; background: #f7f9fc; border-bottom: 1px solid #e0e7ef; }
+    .brand { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 8px; background: #2356bf; color: white; font-size: 12px; font-weight: 700; }
+    .titlebar small { margin-left: auto; color: #56677a; }
+    .toolbar { background: white; min-height: 62px; }
+    .crumb { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .nav { border: 1px solid #d5dfeb; background: #f6f8fb; border-radius: 7px; padding: 5px 11px; }
+    [hidden] { display: none !important; }
+    main { padding: clamp(18px, 4vw, 38px); min-height: 535px; }
+    h1, p { margin: 0; }
+    h1 { font-size: clamp(24px, 4vw, 34px); letter-spacing: -.035em; }
+    .muted { color: #56677a; }
+    .path { margin-top: 6px; overflow-wrap: anywhere; }
+    .projects { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr)); gap: 14px; margin-top: 24px; }
+    .project { text-align: left; display: flex; align-items: center; gap: 14px; min-height: 96px; padding: 16px; border: 1px solid #dae3ee; border-radius: 10px; background: #fbfcfe; }
+    .project:hover, .nav:hover { background: #edf4ff; border-color: #b4caf2; }
+    .project strong, .project small { display: block; }
+    .project small { margin-top: 4px; }
+    .folder { position: relative; display: inline-block; width: 35px; height: 24px; border-radius: 4px; flex: none; background: #efb94b; box-shadow: inset 0 -3px #ce8d263d; }
+    .folder::before { position: absolute; content: ''; top: -5px; left: 0; width: 16px; height: 8px; background: inherit; border-radius: 4px 4px 0 0; }
+    .history { margin-top: 24px; border: 1px solid #dbe4ee; border-radius: 11px; overflow: hidden; }
+    .history-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: #f3f6fa; padding: 11px 16px; }
+    .commit { border-top: 1px solid #e0e7ef; }
+    .commit > summary { display: grid; grid-template-columns: 16px 43px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 13px 16px; cursor: pointer; list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    .commit > summary::before { content: '›'; color: #56677a; font-size: 20px; line-height: 1; }
+    .commit[open] > summary::before { transform: rotate(90deg); }
+    .commit > summary:hover, .commit[open] > summary { background: #f3f7ff; }
+    .version { color: #204ca5; font-weight: 700; }
+    .commit-note { display: block; overflow-wrap: anywhere; }
+    .commit time { display: block; color: #56677a; font-size: 12px; margin-top: 3px; }
+    .counts { display: flex; gap: 7px; flex-wrap: wrap; }
+    .pill { padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+    .added { background: #e6f5ec; color: #145937; }
+    .modified { background: #fff0d4; color: #744600; }
+    .deleted { background: #fce8e9; color: #972d37; }
+    .changes { margin: 8px 16px 17px 32px; padding-left: 14px; border-left: 1px solid #cddbea; }
+    .group { margin: 10px 0; }
+    .tree { list-style: none; margin: 5px 0 0; padding-left: 16px; border-left: 1px solid #e0e7ef; }
+    .tree li { padding: 3px 0; overflow-wrap: anywhere; }
+    .tree summary { cursor: pointer; }
+    .tree .folder { width: 13px; height: 9px; margin: 0 7px 0 4px; }
+    .tree .folder::before { width: 6px; height: 4px; top: -2px; }
+    .footer { border-top: 1px solid #e0e7ef; border-bottom: 0; color: #56677a; font-size: 13px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+    .primary { background: #2356bf; border-color: #2356bf; color: white; }
+    .primary:hover { background: #1948a7; color: white; }
+    dialog { width: min(620px, calc(100% - 24px)); max-height: calc(100% - 24px); border: 1px solid #cad5e3; border-radius: 12px; padding: 22px; color: inherit; }
+    dialog::backdrop { background: #16283b75; }
+    dialog h2 { margin: 0 0 10px; }
+    dialog form { display: grid; gap: 10px; }
+    dialog label { display: block; }
+    dialog input:not([type=checkbox]), dialog select { width: 100%; font: inherit; padding: 7px; border-radius: 5px; border: 1px solid #aab9cc; }
+    dialog fieldset { margin: 0; border: 1px solid #d7e2ef; border-radius: 6px; }
+    .error { color: #972d37; }
+    .error:empty { display: none; }
+    progress { width: 100%; accent-color: #2356bf; }
+    @media (max-width: 600px) {
+      .window { border-radius: 0; }
+      .commit > summary { grid-template-columns: 12px 32px minmax(0, 1fr); }
+      .counts { grid-column: 3; }
+      .changes { margin-left: 19px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="window">
+    <header class="titlebar"><span class="brand" aria-hidden="true">CL</span><strong>CADModelLibrary</strong><small>交互示意</small></header>
+    <nav class="toolbar" aria-label="工程位置">
+      <button type="button" class="nav" id="back" hidden>← 返回</button>
+      <div class="crumb"><span>工程版本管理</span><span id="breadcrumb" hidden></span></div>
+    </nav>
+    <main id="content"></main>
+    <footer class="footer" id="status" aria-live="polite"></footer>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><div id="dialog-body"></div></dialog>
+  <script>
+    const projects = [
+      { name: '发动机装配', path: 'D:/CADProjects/EngineAssembly', commits: [
+        { version: 3, message: '优化活塞结构，新增连杆模型', date: '2026-12-04 16:20', added: ['Components/ConnectingRod.step'], modified: ['Components/Piston.step', 'Assembly/Engine.step'], deleted: ['Archive/EngineDraft.stl'] },
+        { version: 2, message: '增加发动机总装，更新缸体', date: '2026-12-03 14:08', added: ['Assembly/Engine.step', 'Archive/EngineDraft.stl'], modified: ['Components/Cylinder.step'] },
+        { version: 1, message: '初始化工程，导入基础零件', date: '2026-12-02 09:40', added: ['Components/Cylinder.step', 'Components/Piston.step'] },
+      ] },
+      { name: '减速器箱体', path: 'D:/CADProjects/Gearbox', commits: [
+        { version: 2, message: '调整箱体壁厚，补充上盖', date: '2026-12-04 10:36', added: ['Housing/Cover.step'], modified: ['Housing/MainBody.step'] },
+        { version: 1, message: '建立箱体与装配文件', date: '2026-12-01 15:22', added: ['Housing/MainBody.step', 'Assembly/Gearbox.step'] },
+      ] },
+      { name: '机器人夹具', path: 'D:/CADProjects/RobotGripper', commits: [
+        { version: 1, message: '建立夹具和安装底板模型', date: '2026-12-03 11:05', added: ['Parts/Gripper.stl', 'Parts/BasePlate.step'] },
+      ] },
+    ];
+
+    const groups = [['added', '新增'], ['modified', '修改'], ['deleted', '删除']];
+    const content = document.getElementById('content');
+    const status = document.getElementById('status');
+    const breadcrumb = document.getElementById('breadcrumb');
+    const back = document.getElementById('back');
+    const dialog = document.getElementById('dialog');
+    const dialogTitle = document.getElementById('dialog-title');
+    const dialogBody = document.getElementById('dialog-body');
+    const types = ['STEP（.step、.stp）', 'STL（.stl）'];
+    let activeProject = 0;
+
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function folder() {
+      const icon = element('span', 'folder');
+      icon.setAttribute('aria-hidden', 'true');
+      return icon;
+    }
+
+    function heading(title, subtitle) {
+      const titleNode = element('h1', '', title);
+      titleNode.tabIndex = -1;
+      content.replaceChildren(titleNode, element('p', 'muted path', subtitle));
+      return titleNode;
+    }
+
+    function showProjects(restoreFocus = false) {
+      back.hidden = true;
+      breadcrumb.hidden = true;
+      heading('工程项目', `${projects.length} 个工程`);
+      content.append(actionBar(action('＋ 新建工程', createProject, true)));
+      const grid = element('div', 'projects');
+      const buttons = projects.map((project, index) => {
+        const button = element('button', 'project');
+        button.type = 'button';
+        const label = element('span');
+        label.append(element('strong', '', project.name), element('small', 'muted', `最近提交 ${project.commits[0].date}`));
+        button.append(folder(), label);
+        button.addEventListener('click', () => showProject(index));
+        grid.append(button);
+        return button;
+      });
+      content.append(grid);
+      status.textContent = `${projects.length} 个工程`;
+      if (restoreFocus) buttons[activeProject].focus();
+    }
+
+    function fileTree(paths) {
+      const root = { folders: new Map(), files: [] };
+      for (const path of paths) {
+        const parts = path.split('/');
+        const file = parts.pop();
+        let branch = root;
+        for (const part of parts) {
+          if (!branch.folders.has(part)) branch.folders.set(part, { folders: new Map(), files: [] });
+          branch = branch.folders.get(part);
+        }
+        branch.files.push(file);
+      }
+      function render(branch) {
+        const list = element('ul', 'tree');
+        for (const [name, subfolder] of branch.folders) {
+          const entry = element('li');
+          const detail = element('details');
+          detail.open = true;
+          const summary = element('summary');
+          summary.append(folder(), name);
+          detail.append(summary, render(subfolder));
+          entry.append(detail);
+          list.append(entry);
+        }
+        for (const name of branch.files) list.append(element('li', '', name));
+        return list;
+      }
+      return render(root);
+    }
+
+    function commitNode(project, commit) {
+      const detail = element('details', 'commit');
+      const summary = element('summary');
+      const description = element('span');
+      const time = element('time', '', commit.date);
+      time.dateTime = commit.date.replace(' ', 'T');
+      description.append(element('strong', 'commit-note', commit.message), time);
+      const counts = element('span', 'counts');
+      const changes = element('div', 'changes');
+      for (const [type, label] of groups) {
+        const paths = commit[type] || [];
+        if (!paths.length) continue;
+        counts.append(element('span', `pill ${type}`, `${label} ${paths.length}`));
+        const group = element('div', 'group');
+        group.append(element('strong', `pill ${type}`, `${label} · ${paths.length} 个文件`), fileTree(paths));
+        changes.append(group);
+      }
+      if (!changes.children.length) changes.append(element('p', 'muted', '本次提交没有文件变更'));
+      changes.append(actionBar(action('浏览完整快照', () => browseSnapshot(project, commit)), action('导出此版本', () => exportSnapshot(project, commit))));
+      summary.append(element('span', 'version', `V${commit.version}`), description, counts);
+      detail.append(summary, changes);
+      return detail;
+    }
+
+    function showProject(index) {
+      activeProject = index;
+      const project = projects[index];
+      back.hidden = false;
+      breadcrumb.hidden = false;
+      breadcrumb.textContent = `› ${project.name}`;
+      const title = heading(project.name, project.path);
+      content.append(actionBar(
+        action('扫描变化', () => scanProject(project), true),
+        action('模拟工作区修改', () => editWorkingCopy(project)),
+        action('文件类型', () => configureTypes(project)),
+        action('重新绑定', () => rebindProject(project)),
+        action('比较版本', () => compareVersions(project)),
+        action('完整性检查', () => verifyProject(project)),
+      ));
+      const history = element('section', 'history');
+      history.setAttribute('aria-label', '提交历史');
+      const header = element('div', 'history-head');
+      header.append(element('strong', '', '提交历史'), element('span', 'muted', `${project.commits.length} 次提交 · 最新在前`));
+      history.append(header, ...project.commits.map(commit => commitNode(project, commit)));
+      content.append(history);
+      status.textContent = `${project.name} · 当前版本 V${project.commits[0].version}`;
+      title.focus();
+    }
+
+    function action(label, onClick, primary = false) {
+      const button = element('button', primary ? 'nav primary' : 'nav', label);
+      button.type = 'button';
+      button.addEventListener('click', onClick);
+      return button;
+    }
+
+    function actionBar(...buttons) {
+      const bar = element('div', 'actions');
+      bar.append(...buttons);
+      return bar;
+    }
+
+    function modal(title, ...body) {
+      dialogTitle.textContent = title;
+      dialogBody.replaceChildren(...body);
+      if (!dialog.open) dialog.showModal();
+    }
+
+    const close = () => dialog.close();
+
+    function field(label, initial = '', placeholder = '') {
+      const wrapper = element('label', '', label);
+      const input = element('input');
+      input.value = initial;
+      input.placeholder = placeholder;
+      input.required = true;
+      wrapper.append(input);
+      return { wrapper, input };
+    }
+
+    function formModal(title, controls, submitLabel, onSubmit) {
+      const form = element('form');
+      const error = element('p', 'error');
+      error.setAttribute('role', 'alert');
+      const submit = element('button', 'nav primary', submitLabel);
+      submit.type = 'submit';
+      form.append(...controls, error, actionBar(action('取消', close), submit));
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        error.textContent = onSubmit() || '';
+      });
+      modal(title, form);
+    }
+
+    function checkboxes(legend, values, selected = values) {
+      const box = element('fieldset');
+      box.append(element('legend', '', legend));
+      const inputs = values.map(value => {
+        const label = element('label');
+        const input = element('input');
+        input.type = 'checkbox';
+        input.checked = selected.includes(value);
+        label.append(input, ` ${value}`);
+        box.append(label);
+        return input;
+      });
+      return { box, selected: () => values.filter((_value, index) => inputs[index].checked) };
+    }
+
+    function selector(label, entries, selected = 0) {
+      const wrapper = element('label', '', label);
+      const input = element('select');
+      entries.forEach((entry, index) => {
+        const option = element('option', '', entry);
+        option.value = index;
+        input.append(option);
+      });
+      input.selectedIndex = selected;
+      wrapper.append(input);
+      return { wrapper, input };
+    }
+
+    function runTask(title, phases, finish, cancel = close) {
+      const message = element('p', 'muted', phases[0]);
+      message.setAttribute('aria-live', 'polite');
+      const meter = element('progress');
+      meter.setAttribute('aria-label', title);
+      meter.max = phases.length;
+      meter.value = 0;
+      let step = 0;
+      const stop = () => {
+        clearInterval(timer);
+        dialog.removeEventListener('cancel', onEscape);
+      };
+      const cancelTask = () => {
+        stop();
+        cancel();
+        status.textContent = `${title}已取消`;
+      };
+      const onEscape = event => {
+        event.preventDefault();
+        cancelTask();
+      };
+      const timer = setInterval(() => {
+        meter.value = ++step;
+        if (step < phases.length) message.textContent = phases[step];
+        else {
+          stop();
+          finish();
+        }
+      }, 420);
+      dialog.addEventListener('cancel', onEscape);
+      modal(title, message, meter, actionBar(action('取消任务', cancelTask)));
+    }
+
+    function snapshot(project, commit = project.commits[0]) {
+      const files = new Map();
+      for (const entry of [...project.commits].reverse()) {
+        for (const path of [...(entry.added || []), ...(entry.modified || [])]) files.set(path, entry.version);
+        for (const path of entry.deleted || []) files.delete(path);
+        if (entry === commit) break;
+      }
+      return files;
+    }
+
+    function workingCopy(project) {
+      project.working ??= snapshot(project);
+      return project.working;
+    }
+
+    function trackedFiles(project, files) {
+      return new Map([...files].filter(([path]) => {
+        const type = /\.stl$/i.test(path) ? types[1] : /\.st(ep|p)$/i.test(path) ? types[0] : '';
+        return (project.fileTypes || types).includes(type);
+      }));
+    }
+
+    function diff(before, after) {
+      return {
+        added: [...after.keys()].filter(path => !before.has(path)).sort(),
+        modified: [...after.keys()].filter(path => before.has(path) && before.get(path) !== after.get(path)).sort(),
+        deleted: [...before.keys()].filter(path => !after.has(path)).sort(),
+      };
+    }
+
+    function diffView(changes) {
+      const view = element('div');
+      const totals = element('p', 'muted', groups.map(([type, label]) => `${label} ${changes[type].length}`).join(' · '));
+      view.append(totals);
+      for (const [type, label] of groups) {
+        if (!changes[type].length) continue;
+        const section = element('div', 'group');
+        section.append(element('strong', `pill ${type}`, label), fileTree(changes[type]));
+        view.append(section);
+      }
+      return view;
+    }
+
+    function now() {
+      return new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'short' }).format(new Date());
+    }
+
+    function createProject() {
+      const name = field('工程名称', '', '例如：泵体装配');
+      const root = field('工程根目录', '', '例如：D:/CADProjects/Pump');
+      const fileTypes = checkboxes('跟踪文件类型', types);
+      const sample = selector('示例目录内容', ['含 STEP 和 STL 样例', '空目录']);
+      formModal('新建工程', [name.wrapper, root.wrapper, fileTypes.box, sample.wrapper], '创建并生成初始提交', () => {
+        const title = name.input.value.trim();
+        const path = root.input.value.trim();
+        const enabled = fileTypes.selected();
+        if (!title || !path) return '请输入工程名称和根目录。';
+        if (!enabled.length) return '请至少选择一种文件类型。';
+        if (projects.some(project => samePath(project.path, path))) return '该目录已有工程仓库。';
+        const project = { name: title, path, fileTypes: enabled, commits: [] };
+        const files = new Map(sample.input.selectedIndex === 0 ? [['Parts/Base.step', 1], ['Parts/Cover.stl', 1]] : []);
+        runTask('创建工程', ['扫描目录', '保存文件对象', '创建初始提交'], () => {
+          project.working = files;
+          project.commits.push({ version: 1, message: '初始化工程', date: now(), added: [...trackedFiles(project, files).keys()] });
+          projects.push(project);
+          close();
+          showProject(projects.length - 1);
+        });
+      });
+    }
+
+    function samePath(left, right) {
+      const normalize = path => path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+      return normalize(left) === normalize(right);
+    }
+
+    function configureTypes(project) {
+      const options = checkboxes('预设文件类型', types, project.fileTypes || types);
+      formModal('文件类型', [options.box, element('p', 'muted', '停用类型将在下一次扫描中显示为移出跟踪范围。')], '保存', () => {
+        if (!options.selected().length) return '请至少保留一种文件类型。';
+        project.fileTypes = options.selected();
+        close();
+        status.textContent = '文件类型设置已保存，扫描变化可查看影响';
+      });
+    }
+
+    function editWorkingCopy(project) {
+      const operation = selector('文件操作', ['新增或修改文件', '删除文件']);
+      const path = field('工程相对路径', 'Parts/Bracket.step');
+      formModal('模拟工作区修改', [operation.wrapper, path.wrapper], '应用到示例工作区', () => {
+        const relative = path.input.value.trim().replaceAll('\\', '/');
+        if (!/\.(step|stp|stl)$/i.test(relative) || relative.split('/').some(part => !part || part === '..' || part === '.' || part.includes(':'))) return '请输入安全的 STEP、STP 或 STL 相对路径。';
+        const files = workingCopy(project);
+        if (operation.input.selectedIndex === 1) {
+          if (!files.delete(relative)) return '示例工作区里没有这个文件。';
+        } else files.set(relative, (files.get(relative) || 0) + 1);
+        close();
+        status.textContent = `工作区已变更 · ${relative}`;
+      });
+    }
+
+    function scanProject(project) {
+      runTask('扫描工作区', ['枚举受管文件', '计算内容哈希', '对比最新快照'], () => {
+        const changes = diff(snapshot(project), trackedFiles(project, workingCopy(project)));
+        const hasChanges = groups.some(([type]) => changes[type].length);
+        const body = [diffView(changes)];
+        if (!hasChanges) body.push(element('p', 'muted', '没有可提交的变化。可以先使用「模拟工作区修改」。'));
+        const buttons = [action('关闭', close)];
+        if (hasChanges) buttons.push(action('提交这些变化', () => commitChanges(project, changes), true));
+        modal('工作区变化', ...body, actionBar(...buttons));
+      });
+    }
+
+    function commitChanges(project, changes) {
+      const message = field('提交备注', '', '说明本次工程修改');
+      const reused = snapshot(project).size - changes.modified.length - changes.deleted.length;
+      const reuseNote = element('p', 'muted', `完整快照将引用 ${reused} 个未变化文件的已有对象。`);
+      formModal('提交工程版本', [diffView(changes), reuseNote, message.wrapper], '确认提交', () => {
+        if (!message.input.value.trim()) return '请输入提交备注。';
+        const version = project.commits[0].version + 1;
+        const note = message.input.value.trim();
+        runTask('保存提交', ['校验扫描结果', '保存新对象并复用已有对象', '发布完整快照'], () => {
+          const files = workingCopy(project);
+          for (const path of [...changes.added, ...changes.modified]) files.set(path, version);
+          project.commits.unshift({ version, message: note, date: now(), ...changes });
+          close();
+          showProject(activeProject);
+          status.textContent = `V${version} 提交成功`;
+        });
+      });
+    }
+
+    function rebindProject(project) {
+      const root = field('新的工程根目录', `${project.path}-Moved`);
+      const sample = selector('示例新目录状态', ['文件与原工作区一致', '额外包含一个零件', '空目录']);
+      formModal('重新绑定工程目录', [element('p', 'muted', `当前目录：${project.path}`), root.wrapper, sample.wrapper], '扫描新目录', () => {
+        const path = root.input.value.trim();
+        if (!path || samePath(path, project.path)) return '请选择不同的工程目录。';
+        if (projects.some(other => samePath(other.path, path))) return '该目录已绑定其他工程。';
+        const files = sample.input.selectedIndex === 2 ? new Map() : new Map(workingCopy(project));
+        if (sample.input.selectedIndex === 1) files.set('Moved/NewComponent.step', project.commits[0].version + 1);
+        runTask('扫描候选目录', ['扫描新目录', '与当前版本比较'], () => {
+          const changes = diff(snapshot(project), trackedFiles(project, files));
+          modal('确认重新绑定', element('p', 'muted', path), diffView(changes), actionBar(action('取消', close), action('确认绑定', () => {
+            project.path = path;
+            project.working = files;
+            close();
+            showProject(activeProject);
+            status.textContent = `目录已更新 · 当前版本仍为 V${project.commits[0].version}`;
+          }, true)));
+        });
+      });
+    }
+
+    function compareVersions(project) {
+      const labels = project.commits.map(commit => `V${commit.version} · ${commit.message}`);
+      const before = selector('基准版本', labels, Math.min(1, labels.length - 1));
+      const after = selector('目标版本', labels);
+      formModal('比较历史版本', [before.wrapper, after.wrapper], '比较', () => {
+        if (before.input.selectedIndex === after.input.selectedIndex) return '请选择两个不同的版本。';
+        const from = project.commits[before.input.selectedIndex];
+        const to = project.commits[after.input.selectedIndex];
+        modal(`版本差异 · V${from.version} → V${to.version}`, diffView(diff(snapshot(project, from), snapshot(project, to))), actionBar(action('重新选择', () => compareVersions(project)), action('关闭', close)));
+      });
+    }
+
+    function browseSnapshot(project, commit) {
+      const paths = [...snapshot(project, commit).keys()].sort();
+      modal(`V${commit.version} 完整快照`, element('p', 'muted', `${paths.length} 个受管文件`), fileTree(paths), actionBar(action('关闭', close), action('选择文件提取', () => exportSnapshot(project, commit, true), true)));
+    }
+
+    function exportSnapshot(project, commit, selectedOnly = false) {
+      const paths = [...snapshot(project, commit).keys()].sort();
+      const files = checkboxes('选择历史文件', paths, []);
+      const target = field('导出目标目录', `D:/CADExports/${project.name}-V${commit.version}`);
+      const mode = selector('目标目录状态', ['新目录', '已存在（演示冲突）']);
+      formModal(`V${commit.version} ${selectedOnly ? '历史文件提取' : '完整工程导出'}`, [
+        element('p', 'muted', '演示按历史快照恢复相对路径并校验内容。'), ...(selectedOnly ? [files.box] : []), target.wrapper, mode.wrapper,
+      ], '开始导出', () => {
+        const chosen = selectedOnly ? files.selected() : paths;
+        if (!target.input.value.trim()) return '请输入导出目标目录。';
+        if (selectedOnly && !chosen.length) return '请至少选择一个历史文件。';
+        const destination = target.input.value.trim();
+        if (mode.input.selectedIndex === 1 || projects.some(other => samePath(other.path, destination))) return '目标目录已存在，请选择新目录。';
+        runTask('导出历史版本', ['检查目标与历史对象', '复制文件并校验哈希', '发布导出目录'], () => {
+          modal('导出完成（模拟）', element('p', 'muted', `${chosen.length} 个文件 · ${destination}`), fileTree(chosen), actionBar(action('完成', close, true)));
+        });
+      });
+    }
+
+    function verifyProject(project) {
+      const sample = selector('演示检查结果', ['仓库完整', '历史对象缺失']);
+      formModal('仓库完整性检查', [sample.wrapper], '开始检查', () => {
+        const missing = sample.input.selectedIndex === 1;
+        runTask('检查仓库', ['检查提交关系', '验证快照引用', '校验对象哈希'], () => {
+          const message = missing ? '发现 1 个问题：历史快照引用的文件对象缺失。' : `检查通过：${project.commits.length} 次提交的快照引用和对象校验正常。`;
+          modal('检查结果（模拟）', element('p', missing ? 'error' : 'muted', message), actionBar(action('完成', close, true)));
+        });
+      });
+    }
+
+    back.addEventListener('click', () => showProjects(true));
+    showProjects();
+  </script>
+</body>
+</html>
