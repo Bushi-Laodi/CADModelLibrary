@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PyQt6.QtCore import QEventLoop, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QEventLoop, QTimer, Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QStackedWidget
 
 from cad_library.contracts import (
     CommitDetail,
@@ -379,3 +380,70 @@ def test_preview_panel_states(qapp: QApplication) -> None:
     panel.clear()
     assert panel.state == "idle"
     assert panel.selected_path is None
+
+
+def test_shown_main_window_navigation_buttons_switch_default_modules(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    from tests.unit.frontend.test_main_window import _make_window
+
+    window, _, _, _ = _make_window(tmp_path)
+    try:
+        window.show()
+        qapp.processEvents()
+
+        central = window.centralWidget()
+        nav = window._module_nav
+        stack = window._module_stack
+        library_button, version_button = window._nav_library_btn, window._nav_vc_btn
+        assert nav.parentWidget() is central
+        assert nav.isVisible()
+        assert central.rect().contains(nav.geometry())
+        assert nav.geometry().bottom() < stack.geometry().top()
+        assert isinstance(stack, QStackedWidget)
+        assert stack.count() == 2
+        assert [button.text() for button in (library_button, version_button)] == [
+            "模型库", "工程版本管理",
+        ]
+        for button in (library_button, version_button):
+            assert button.isVisible()
+            assert not button.rect().isEmpty()
+            assert central.childAt(button.mapTo(central, button.rect().center())) is button
+
+        assert window.active_module == "library"
+        library_page = stack.currentWidget()
+        assert library_page is window._library_page
+        if qapp.platformName() == "windows":
+            from ctypes import WinDLL
+            from ctypes.wintypes import HWND
+
+            get_parent = WinDLL("user32").GetParent
+            get_parent.argtypes = (HWND,)
+            get_parent.restype = HWND
+            stack_handle = stack.windowHandle()
+            library_handle = library_page.windowHandle()
+            assert stack_handle is not None and library_handle is not None
+            # Qt widget parenting alone misses the native window that can cover the bar.
+            assert get_parent(int(library_handle.winId())) == int(stack_handle.winId())
+        assert window._toolbar.isVisible()
+        assert {"导入", "编辑", "删除", "导出", "刷新"} <= {
+            action.text() for action in window._toolbar.actions()
+        }
+
+        QTest.mouseClick(version_button, Qt.MouseButton.LeftButton)
+        workspace = window.version_control_workspace
+        assert window.active_module == "version_control"
+        assert stack.currentWidget() is workspace
+        _pump_until(lambda: workspace.project_list_page.state == "ready")
+        assert {project.name for project in workspace.project_list_page.projects} == {
+            "发动机装配", "机器人夹具", "减速器箱体",
+        }
+
+        QTest.mouseClick(library_button, Qt.MouseButton.LeftButton)
+        assert window.active_module == "library"
+        assert stack.currentWidget() is library_page
+        assert window._toolbar.isVisible()
+    finally:
+        window.begin_shutdown()
+        _pump_until(lambda: window.is_shutdown)
+    assert window.version_control_workspace.is_shutdown

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPixmap, QShowEvent
+from PyQt6.QtGui import QAction, QCloseEvent, QColor, QGuiApplication, QIcon, QPixmap, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -433,6 +433,10 @@ class MainWindow(QMainWindow):
         central_layout.addWidget(self._module_nav)
 
         self._module_stack = QStackedWidget(central)
+        if QGuiApplication.platformName() == "windows":
+            # Create the destination HWND before reparenting the native VTK subtree.
+            # Without it, the library page's HWND can remain under central and cover the navigation.
+            self._module_stack.winId()
         self._vc_workspace = VersionControlWorkspace(
             MockVersionControlService(), self._module_stack
         )
