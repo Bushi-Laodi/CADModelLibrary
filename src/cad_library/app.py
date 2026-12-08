@@ -52,10 +52,31 @@ def _run_window(
             # A show failure or early loop exit may leave work in flight.
             # Continue dispatching GUI events while the window drains it.
             window.begin_shutdown()
-            if not drained:
+            while not drained:
                 cleanup_loop.exec()
-            if not drained:
-                raise RuntimeError("The window did not finish shutting down.")
+
+
+def _attach_version_control(window: MainWindow, lifetime: ExitStack, workspace_root: Path) -> None:
+    """Install a recovered service, or explicitly disable the P6 workspace."""
+    from cad_library.exceptions import VersionControlError
+
+    try:
+        from cad_library.config import VersionControlConfig
+        from cad_library.services.version_control_service import VersionControlService
+
+        # A Git checkout is a development launch. Installed copies use LOCALAPPDATA.
+        development_root = workspace_root if (workspace_root / ".git").exists() else None
+        config = VersionControlConfig.resolve(workspace_root=development_root)
+        service = lifetime.enter_context(VersionControlService.open(config, require_recovered=True))
+    except VersionControlError as exc:
+        _LOG.warning("P6 version control initialization failed (%s).", exc.code)
+        window.set_version_control_unavailable(f"工程版本管理初始化失败（{exc.code}）：{exc.message}")
+    except Exception as exc:
+        kind = type(exc).__name__
+        _LOG.error("P6 version control initialization failed (%s).", kind)
+        window.set_version_control_unavailable(f"工程版本管理初始化发生异常（{kind}），请检查应用日志。")
+    else:
+        window.set_version_control_service(service)
 
 
 def main() -> int:
@@ -93,7 +114,8 @@ def main() -> int:
         ):
             raise RuntimeError("The Qt application must be idle on the main thread.")
 
-        with ExitStack() as startup_cleanup:
+        # Unlike the UI startup callbacks, P6 remains application-owned until drain.
+        with ExitStack() as p6_lifetime, ExitStack() as startup_cleanup:
             stage = "initializing the model library"
             workspace_root = Path(__file__).resolve().parents[2]
             config = LibraryConfig.for_workspace(workspace_root)
@@ -119,6 +141,9 @@ def main() -> int:
 
             stage = "creating the Phase 5 main window"
             window = MainWindow(service, preview, thumbnails)
+
+            stage = "attaching the P6 version control service"
+            _attach_version_control(window, p6_lifetime, workspace_root)
 
             stage = "running the desktop window"
             return _run_window(application, window, startup_cleanup)
