@@ -85,6 +85,15 @@ class Projects:
             (repo_id, commit_id),
         ))
 
+    def update_file_types(self, binding: Binding, types: tuple[str, ...], now: str) -> None:
+        repo = binding.repo_id
+        self._db.execute("DELETE FROM project_file_types WHERE repo_id = ?", (repo,))
+        self._insert_types(repo, types)
+        self._db.execute(
+            "UPDATE projects SET config_revision = config_revision + 1, updated_at = ? WHERE repo_id = ?",
+            (now, repo),
+        )
+
     def create_v1(
         self, record: CommitRecord, name: str, root: Path, root_key: str,
         types: tuple[str, ...], snapshot: tuple[SnapshotFile, ...],

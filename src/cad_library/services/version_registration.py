@@ -53,7 +53,11 @@ class VersionRegistration:
                 raise VersionControlError("ROOT_ALREADY_BOUND", "该实际目录已经绑定到工程。")
         check_cancelled(task)
         operation = _Operation(uuid4().hex, uuid4().hex, uuid4().hex)
-        self._staging.create(operation.id)
+        try:
+            self._staging.create(operation.id)
+        except (OSError, VersionControlError):
+            _LOG.warning("P6 staging initialization failed for %s", operation.id)
+            raise
         staged: dict[str, StagedObject] = {}
 
         def capture(source: BinaryIO, chunk_task: TaskContext) -> tuple[str, int]:
@@ -177,8 +181,10 @@ class VersionRegistration:
                 raise VersionControlError("ROOT_ALREADY_BOUND", "该实际目录已经绑定到工程。")
             projects.create_v1(record, name, root, root_key, types, snapshot)
             changed = db.execute(
-                "UPDATE publish_operations SET state='COMMITTED' WHERE operation_id=? AND state='PREPARED'",
-                (operation.id,),
+                """UPDATE publish_operations SET state='COMMITTED'
+                   WHERE operation_id=? AND repo_id=? AND target_commit_id=?
+                     AND operation_type='register' AND expected_head IS NULL AND state='PREPARED'""",
+                (operation.id, operation.repo_id, operation.commit_id),
             ).rowcount
             if changed != 1:
                 raise VersionControlError("REPOSITORY_ERROR", "注册发布日志状态不一致。")

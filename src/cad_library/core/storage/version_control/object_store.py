@@ -44,9 +44,8 @@ class ObjectStore:
         """Verify the digest and rewind the same protected handle for the reader."""
         path = self._path(repo_id, sha256)
         try:
-            with directory_chain(path.parent), windows.open_reader(path) as source:
-                if os.fstat(source.fileno()).st_nlink != 1:
-                    raise VersionControlError("UNSAFE_PATH", "Managed objects cannot be hard links.")
+            with directory_chain(path.parent) as parent, windows.open_reader(path) as source:
+                self._verify_managed_file(parent, source, path.name)
                 digest, size = digest_stream(source, task, phase="verify_object")
                 if digest != sha256 or (size_bytes is not None and size != size_bytes):
                     raise VersionControlError("REPOSITORY_CORRUPT", "Object contents do not match.")

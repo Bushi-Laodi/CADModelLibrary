@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -417,3 +417,256 @@ def test_committed_cleanup_failure_keeps_success(registration_root, monkeypatch:
     with VersionControlService.open(config) as service:
         assert service.get_history(result.repo_id) == [result]
         assert RegistrationStaging(config.data_root).operation_ids() == ()
+
+
+def test_scan_reports_four_ordered_statuses_and_removal_reasons(registration_root) -> None:
+    config, root = registration_root
+    for name in ("moved.step", "changed.step", "same.STP", "gone.step", "disabled.stl"):
+        (root / name).write_bytes(name.encode())
+    with VersionControlService.open(config) as service:
+        original = service.register_project("v1", root, ("step", "stl"), Task())
+        original_snapshot = service.get_snapshot_files(original.repo_id, original.commit_id)
+        no_changes = service.scan_changes(original.repo_id, Task())
+        assert no_changes.summary.unchanged == len(no_changes.files) == 5
+        assert no_changes.summary.added == no_changes.summary.modified == no_changes.summary.deleted == 0
+
+        (root / "moved.step").rename(root / "moved-to.step")
+        (root / "changed.step").write_bytes(b"changed")
+        (root / "gone.step").unlink()
+        (root / "added.step").write_bytes(b"added")
+        same = root / "same.STP"
+        info = same.stat()
+        os.utime(same, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        service.update_file_types(original.repo_id, ["step"])
+        task = Task()
+        result = service.scan_changes(original.repo_id, task)
+        assert result.kind == "commit" and result.base_commit_id == original.commit_id
+        assert [change.relative_path for change in result.files] == sorted(
+            change.relative_path for change in result.files
+        )
+        assert {change.relative_path: (change.status, change.removal_reason) for change in result.files} == {
+            "added.step": ("ADDED", None),
+            "changed.step": ("MODIFIED", None),
+            "disabled.stl": ("DELETED", "TRACKING_DISABLED"),
+            "gone.step": ("DELETED", "MISSING_FROM_WORKSPACE"),
+            "moved.step": ("DELETED", "MISSING_FROM_WORKSPACE"),
+            "moved-to.step": ("ADDED", None),
+            "same.STP": ("UNCHANGED", None),
+        }
+        assert (result.summary.added, result.summary.modified, result.summary.deleted, result.summary.unchanged) == (
+            2, 1, 3, 1,
+        )
+        assert all(progress.unit == "files" for progress in task.progress)
+        hashed = [progress for progress in task.progress if progress.phase == "读取工程文件"]
+        assert [item.completed for item in hashed] == list(range(5))
+        assert all(item.total == 4 for item in hashed)
+        assert task.progress[0].total is None and task.progress[-1].total is None
+        assert (root / "disabled.stl").exists()
+        assert service.get_history(original.repo_id) == [original]
+        assert service.get_snapshot_files(original.repo_id, original.commit_id) == original_snapshot
+        assert len(list((config.data_root / "repositories").glob("*/objects/*/*"))) == len(original_snapshot)
+        assert not RegistrationStaging(config.data_root).operation_ids()
+        service.update_file_types(original.repo_id, ("step", "stl"))
+        enabled = service.scan_changes(original.repo_id, Task())
+        assert next(change for change in enabled.files if change.relative_path == "disabled.stl").status == "UNCHANGED"
+
+
+def test_configuration_updates_and_latest_successful_preview(registration_root) -> None:
+    config, root = registration_root
+    with VersionControlService.open(config) as service:
+        version = service.register_project("v1", root, ("step", "stl"), Task())
+        repo = version.repo_id
+        initial = service.scan_changes(repo, Task())
+        work = service._work(repo)
+        service.update_file_types(repo, ["stl", "step"])
+        with service._database.connect() as db:
+            assert Projects(db).binding(repo).revision == 0
+        assert work.preview is not None and work.preview.preview.token == initial.token
+        for invalid in ([], ["step", "step"], ["iges"]):
+            with pytest.raises(VersionControlError) as error:
+                service.update_file_types(repo, invalid)
+            assert error.value.code == "INVALID_ARGUMENT"
+        task = Task()
+        task.cancelled = True
+        with pytest.raises(VersionControlError) as cancelled:
+            service.scan_changes(repo, task)
+        assert cancelled.value.code == "CANCELLED"
+        assert work.preview is not None and work.preview.preview.token == initial.token
+        another = service.scan_changes(repo, Task())
+        assert work.preview is not None and work.preview.preview.token == another.token != initial.token
+        assert service.update_file_types(repo, ["stl"]).head_commit_id == version.commit_id
+        with service._database.connect() as db:
+            assert Projects(db).binding(repo).revision == 1
+        assert work.preview is None
+    with VersionControlService.open(config) as reopened:
+        assert reopened._work(repo).preview is None
+
+
+def test_scan_rechecks_configuration_and_rejects_overlapping_scan(registration_root) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    entered, resume = Event(), Event()
+
+    class BlockingTask(Task):
+        def report_progress(self, progress: TaskProgress) -> None:
+            if progress.phase == "读取工程文件" and progress.completed == 0:
+                entered.set()
+                assert resume.wait(10)
+
+    with VersionControlService.open(config) as service, ThreadPoolExecutor(1) as worker:
+        version = service.register_project("v1", root, ("step", "stl"), Task())
+        repo = version.repo_id
+        pending = worker.submit(service.scan_changes, repo, BlockingTask())
+        try:
+            assert entered.wait(10)
+            with pytest.raises(VersionControlError) as busy:
+                service.scan_changes(repo, Task())
+            assert busy.value.code == "REPOSITORY_BUSY"
+            service.update_file_types(repo, ("stl",))
+        finally:
+            resume.set()
+        with pytest.raises(VersionControlError) as stale:
+            pending.result(timeout=10)
+        assert stale.value.code == "SCAN_INCOMPLETE"
+        assert service._work(repo).preview is None
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "add"])
+def test_scan_rejects_mutated_manifest(registration_root, change: str) -> None:
+    config, root = registration_root
+    file = root / "a.step"
+    file.write_bytes(b"a")
+
+    class MutateTask(Task):
+        def report_progress(self, progress: TaskProgress) -> None:
+            if progress.phase == "读取工程文件" and progress.completed == 0 and change == "replace":
+                replacement = root / "standby"
+                previous = file.stat()
+                replacement.write_bytes(b"a")
+                os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                replacement.replace(file)
+            if progress.phase == "复验工程清单":
+                if change == "remove":
+                    file.unlink()
+                elif change == "add":
+                    (root / "new.step").write_bytes(b"new")
+
+    with VersionControlService.open(config) as service:
+        version = service.register_project("v1", root, ("step",), Task())
+        accepted = service.scan_changes(version.repo_id, Task())
+        with pytest.raises(VersionControlError) as error:
+            service.scan_changes(version.repo_id, MutateTask())
+        assert error.value.code == "SCAN_INCOMPLETE"
+        evidence = service._work(version.repo_id).preview
+        assert evidence is not None and evidence.preview.token == accepted.token
+        assert service.get_history(version.repo_id) == [version]
+
+
+def test_scan_rejects_replaced_root_but_preserves_offline_history(registration_root) -> None:
+    config, root = registration_root
+    with VersionControlService.open(config) as service:
+        version = service.register_project("v1", root, ("step",), Task())
+        root.rename(root.with_name("old"))
+        root.mkdir()
+        assert service.get_project(version.repo_id).workspace_status == "UNAVAILABLE"
+        with pytest.raises(VersionControlError) as exc:
+            service.scan_changes(version.repo_id, Task())
+        assert exc.value.code == "ROOT_UNAVAILABLE"
+        assert service.get_history(version.repo_id) == [version]
+
+
+def test_registered_workspace_rejects_junction_and_app_root(registration_root) -> None:
+    config, root = registration_root
+    outside = root.parent / "outside"
+    outside.mkdir()
+    (outside / "model.step").write_bytes(b"external")
+    with VersionControlService.open(config) as service:
+        with pytest.raises(VersionControlError) as overlap:
+            service.register_project("overlap", config.data_root, ("step",), Task())
+        assert overlap.value.code == "UNSAFE_PATH"
+        version = service.register_project("v1", root, ("step",), Task())
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(root / "junction"), str(outside)],
+            capture_output=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        with pytest.raises(VersionControlError) as unsafe:
+            service.scan_changes(version.repo_id, Task())
+        assert unsafe.value.code == "UNSAFE_PATH"
+        assert service.get_snapshot_files(version.repo_id, version.commit_id) == ()
+
+
+def test_failed_v1_sql_transaction_rolls_back_and_compensates(
+    registration_root, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    original = Projects.create_v1
+
+    def fail_after_sql(self, *args, **kwargs) -> None:
+        original(self, *args, **kwargs)
+        raise VersionControlError("REPOSITORY_ERROR", "模拟事务在提交前失败")
+
+    monkeypatch.setattr(Projects, "create_v1", fail_after_sql)
+    with VersionControlService.open(config) as service:
+        with pytest.raises(VersionControlError, match="提交前失败"):
+            service.register_project("failed", root, ("step",), Task())
+        assert service.list_projects() == []
+        with service._database.connect() as db:
+            for table in ("commits", "objects", "snapshot_files", "publish_operations", "publish_new_objects"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    assert not list((config.data_root / "repositories").glob("*/objects/*/*"))
+
+
+def test_prepared_acknowledgement_failure_never_publishes(registration_root, monkeypatch) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    original = VersionRegistration._prepare
+
+    def lose_ack(self, *args, **kwargs) -> None:
+        original(self, *args, **kwargs)
+        raise VersionControlError("REPOSITORY_ERROR", "模拟准备日志回报异常")
+
+    def unexpected_publish(*args, **kwargs) -> None:
+        pytest.fail("Objects cannot publish after an uncertain PREPARED result.")
+
+    monkeypatch.setattr(VersionRegistration, "_prepare", lose_ack)
+    monkeypatch.setattr(ObjectStore, "publish_staged", unexpected_publish)
+    with VersionControlService.open(config) as service:
+        with pytest.raises(VersionControlError, match="准备日志回报异常"):
+            service.register_project("failed", root, ("step",), Task())
+        with service._database.connect() as db:
+            assert db.execute("SELECT count(*) FROM publish_operations").fetchone()[0] == 0
+        assert service.list_projects() == []
+    assert RegistrationStaging(config.data_root).operation_ids() == ()
+
+
+def test_contradictory_startup_log_preserves_all_evidence(registration_root) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    (root / "b.step").write_bytes(b"b")
+    child = _launch_registration(config, root, "object")
+    assert child.returncode == 41, child.stderr
+    db = VersionControlDatabase(config)
+    with db.lifetime(), db.transaction() as connection:
+        connection.execute("UPDATE publish_operations SET state = 'COMMITTED'")
+    for _ in range(2):
+        with VersionControlService.open(config) as service:
+            assert service.list_projects() == []
+            with pytest.raises(VersionControlError) as error:
+                service.register_project("blocked", root, ("step",), Task())
+            assert error.value.code == "REPOSITORY_ERROR"
+            assert len(RegistrationStaging(config.data_root).operation_ids()) == 1
+    assert len(list((config.data_root / "repositories").glob("*/objects/*/*"))) == 1
+
+
+def test_scan_sharing_conflict_is_incomplete(registration_root) -> None:
+    config, root = registration_root
+    file = root / "a.step"
+    file.write_bytes(b"a")
+    with VersionControlService.open(config) as service:
+        project = service.register_project("v1", root, ("step",), Task())
+        with file.open("r+b"), pytest.raises(VersionControlError) as error:
+            service.scan_changes(project.repo_id, Task())
+        assert error.value.code == "SCAN_INCOMPLETE"
+        assert service._work(project.repo_id).preview is None
