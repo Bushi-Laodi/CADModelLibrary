@@ -109,8 +109,9 @@ class VersionRegistration:
         self._cleanup(operation, logged=True)
         return record
 
-    def recover(self) -> None:
+    def recover(self) -> OSError | VersionControlError | None:
         """Reconcile registration logs and private directories before accepting work."""
+        failure: OSError | VersionControlError | None = None
         try:
             with self._database.connect() as db:
                 operations = [
@@ -120,35 +121,40 @@ class VersionRegistration:
                     )
                 ]
                 logged_ids = {row[0] for row in db.execute("SELECT operation_id FROM publish_operations")}
-        except VersionControlError:
+        except VersionControlError as exc:
             self._blocked.set()
             _LOG.error("Unable to read the P6 publication log at startup.")
-            return
+            return exc
         for operation in operations:
             try:
                 self._staging.path_for(operation.id)
                 state = self._state(operation)
                 if state == "PREPARED":
-                    self._rollback(operation)
+                    error = self._rollback(operation)
                 elif state == "COMMITTED":
                     self._verify_committed(operation)
-                    self._cleanup(operation, logged=True)
+                    error = self._cleanup(operation, logged=True)
                 else:
                     raise VersionControlError("REPOSITORY_ERROR", "恢复时注册日志消失。")
+                if failure is None:
+                    failure = error
             except (OSError, VersionControlError) as exc:
                 self._blocked.set()
+                if failure is None:
+                    failure = exc
                 _LOG.error("P6 registration recovery retained unresolved evidence (%s)", type(exc).__name__)
         try:
             orphan_ids = set(self._staging.operation_ids()) - logged_ids
         except (OSError, VersionControlError) as exc:
             self._blocked.set()
             _LOG.error("Unable to inspect P6 private registration staging (%s)", type(exc).__name__)
-            return
+            return failure if failure is not None else exc
         for operation_id in sorted(orphan_ids):
             try:
                 self._staging.cleanup(operation_id)
             except (OSError, VersionControlError) as exc:
                 _LOG.warning("P6 unlogged staging retained for %s (%s)", operation_id, type(exc).__name__)
+        return failure
 
     def _verify_committed(self, operation: _Operation) -> None:
         with self._database.connect() as db:
@@ -215,7 +221,7 @@ class VersionRegistration:
                 return "COMMITTED"
         raise VersionControlError("REPOSITORY_ERROR", "注册发布状态互相矛盾。")
 
-    def _cleanup(self, operation: _Operation, *, logged: bool = False) -> None:
+    def _cleanup(self, operation: _Operation, *, logged: bool = False) -> OSError | VersionControlError | None:
         try:
             self._staging.cleanup(operation.id)
             if logged:
@@ -224,8 +230,10 @@ class VersionRegistration:
                     db.execute("DELETE FROM publish_operations WHERE operation_id=?", (operation.id,))
         except (OSError, VersionControlError) as exc:
             _LOG.warning("P6 registration cleanup deferred for %s (%s)", operation.id, type(exc).__name__)
+            return exc
+        return None
 
-    def _rollback(self, operation: _Operation) -> None:
+    def _rollback(self, operation: _Operation) -> OSError | VersionControlError | None:
         try:
             with self._database.transaction() as db:
                 planned = db.execute(
@@ -243,5 +251,5 @@ class VersionRegistration:
         except (OSError, VersionControlError) as exc:
             self._blocked.set()
             _LOG.warning("P6 registration compensation deferred for %s (%s)", operation.id, type(exc).__name__)
-            return
-        self._cleanup(operation, logged=True)
+            return exc
+        return self._cleanup(operation, logged=True)

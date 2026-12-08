@@ -650,6 +650,10 @@ def test_contradictory_startup_log_preserves_all_evidence(registration_root) -> 
     db = VersionControlDatabase(config)
     with db.lifetime(), db.transaction() as connection:
         connection.execute("UPDATE publish_operations SET state = 'COMMITTED'")
+    with pytest.raises(VersionControlError, match="发布状态互相矛盾") as unavailable:
+        with VersionControlService.open(config, require_recovered=True):
+            pytest.fail("Failed recovery must not yield an application service.")
+    assert unavailable.value.code == "REPOSITORY_ERROR"
     for _ in range(2):
         with VersionControlService.open(config) as service:
             assert service.list_projects() == []

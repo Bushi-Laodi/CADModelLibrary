@@ -122,14 +122,23 @@ class VersionControlService:
         self._registering: set[str] = set()
         self._repo_guard = Lock()
         self._repository_work: dict[str, _RepositoryWork] = {}
-        self._registration.recover()
+        self._recovery_failure = self._registration.recover()
 
     @classmethod
     @contextmanager
-    def open(cls, config: VersionControlConfig) -> Iterator["VersionControlService"]:
+    def open(
+        cls, config: VersionControlConfig, *, require_recovered: bool = False,
+    ) -> Iterator["VersionControlService"]:
+        """Open under the instance lock. Desktop startup requires successful recovery."""
         database = VersionControlDatabase(config)
         with database.lifetime():
-            yield cls(config, database)
+            service = cls(config, database)
+            if require_recovered and service._recovery_failure is not None:
+                failure = service._recovery_failure
+                if isinstance(failure, VersionControlError):
+                    raise failure
+                raise VersionControlError("STORAGE_ERROR", "无法完成工程版本库的恢复清理。") from failure
+            yield service
 
     @contextmanager
     def _root_slot(self, key: str, task: TaskContext) -> Iterator[None]:
