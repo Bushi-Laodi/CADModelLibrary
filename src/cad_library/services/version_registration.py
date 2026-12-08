@@ -64,6 +64,8 @@ class VersionRegistration:
             return item.sha256, item.size_bytes
 
         prepare_attempted = False
+        prepared = False
+        commit_attempted = False
         try:
             snapshot = read_workspace(root, root_handle, extensions, task, read_file=capture)
             record = CommitRecord(
@@ -72,18 +74,22 @@ class VersionRegistration:
             )
             prepare_attempted = True
             self._prepare(operation, record.created_at, staged)
+            prepared = True
             task.report_progress(TaskProgress("发布初始版本", 0, None, "files"))
             check_cancelled(task)
             # Cancellation is closed for the whole operation, even for an empty V1.
             for item in staged.values():
                 self._objects.publish_staged(operation.repo_id, item)
+            commit_attempted = True
             self._commit(operation, record, name, root, root_key, types, snapshot)
-        except Exception as error:
+        except Exception:
             if not prepare_attempted:
                 self._cleanup(operation)
                 raise
             try:
                 state = self._state(operation)
+                if (prepared and state is None) or (state == "COMMITTED" and not commit_attempted):
+                    raise VersionControlError("REPOSITORY_ERROR", "注册日志与发布阶段不一致。")
             except (OSError, VersionControlError) as exc:
                 self._blocked.set()
                 _LOG.error("Unable to resolve P6 registration %s", operation.id)
@@ -95,9 +101,57 @@ class VersionRegistration:
                 self._rollback(operation)
             else:
                 self._cleanup(operation)
-            raise error
+            raise
         self._cleanup(operation, logged=True)
         return record
+
+    def recover(self) -> None:
+        """Reconcile registration logs and private directories before accepting work."""
+        try:
+            with self._database.connect() as db:
+                operations = [
+                    _Operation(*row) for row in db.execute(
+                        """SELECT operation_id,repo_id,target_commit_id
+                           FROM publish_operations WHERE operation_type='register' ORDER BY operation_id""",
+                    )
+                ]
+                logged_ids = {row[0] for row in db.execute("SELECT operation_id FROM publish_operations")}
+        except VersionControlError:
+            self._blocked.set()
+            _LOG.error("Unable to read the P6 publication log at startup.")
+            return
+        for operation in operations:
+            try:
+                self._staging.path_for(operation.id)
+                state = self._state(operation)
+                if state == "PREPARED":
+                    self._rollback(operation)
+                elif state == "COMMITTED":
+                    self._verify_committed(operation)
+                    self._cleanup(operation, logged=True)
+                else:
+                    raise VersionControlError("REPOSITORY_ERROR", "恢复时注册日志消失。")
+            except (OSError, VersionControlError) as exc:
+                self._blocked.set()
+                _LOG.error("P6 registration recovery retained unresolved evidence (%s)", type(exc).__name__)
+        try:
+            orphan_ids = set(self._staging.operation_ids()) - logged_ids
+        except (OSError, VersionControlError) as exc:
+            self._blocked.set()
+            _LOG.error("Unable to inspect P6 private registration staging (%s)", type(exc).__name__)
+            return
+        for operation_id in sorted(orphan_ids):
+            try:
+                self._staging.cleanup(operation_id)
+            except (OSError, VersionControlError) as exc:
+                _LOG.warning("P6 unlogged staging retained for %s (%s)", operation_id, type(exc).__name__)
+
+    def _verify_committed(self, operation: _Operation) -> None:
+        with self._database.connect() as db:
+            snapshot = Projects(db).snapshot(operation.repo_id, operation.commit_id)
+        for digest, size in {file.sha256: file.size_bytes for file in snapshot}.items():
+            with self._objects.open_verified(operation.repo_id, digest, size_bytes=size):
+                pass
 
     def _prepare(self, operation: _Operation, now: str, staged: dict[str, StagedObject]) -> None:
         self.require_writable()

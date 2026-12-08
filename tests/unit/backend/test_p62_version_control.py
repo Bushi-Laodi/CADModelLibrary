@@ -5,6 +5,8 @@ from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import Barrier
 from uuid import uuid4
 
@@ -22,6 +24,7 @@ from cad_library.exceptions import VersionControlError
 from cad_library.repositories.version_control.database import VersionControlDatabase
 from cad_library.repositories.version_control.projects import Projects
 from cad_library.services.version_control_service import VersionControlService
+from cad_library.services.version_registration import VersionRegistration
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="P6.2 requires Windows NTFS")
 
@@ -267,3 +270,150 @@ def test_late_cancel_does_not_abort_v1(registration_root, monkeypatch: pytest.Mo
     with VersionControlService.open(config) as service:
         assert service.register_project("v1", root, ("step",), task).file_count == 2
         assert task.cancelled
+
+
+_CHILD_REGISTRATION = """
+import os
+from pathlib import Path
+import sys
+from cad_library.config import VersionControlConfig
+from cad_library.core.storage.version_control.object_store import ObjectStore
+from cad_library.core.storage.version_control.registration_staging import RegistrationStaging
+from cad_library.exceptions import VersionControlError
+from cad_library.services.version_control_service import VersionControlService
+from cad_library.services.version_registration import VersionRegistration
+
+class Task:
+    def is_cancelled(self):
+        return False
+    def report_progress(self, progress):
+        pass
+
+cut = sys.argv[3]
+owner, name = {
+    'staging': (RegistrationStaging, 'stage'),
+    'prepared': (VersionRegistration, '_prepare'),
+    'object': (ObjectStore, 'publish_staged'),
+    'committed': (VersionRegistration, '_commit'),
+    'commit_ack': (VersionRegistration, '_commit'),
+}[cut]
+original = getattr(owner, name)
+def interruption(self, *args, **kwargs):
+    original(self, *args, **kwargs)
+    if cut == 'commit_ack':
+        raise VersionControlError('REPOSITORY_ERROR', 'simulated missing commit acknowledgement')
+    os._exit(41)
+setattr(owner, name, interruption)
+with VersionControlService.open(VersionControlConfig(Path(sys.argv[1]))) as service:
+    result = service.register_project('crash', Path(sys.argv[2]), ('step',), Task())
+    assert result.file_count == 2
+"""
+
+
+def _launch_registration(config: VersionControlConfig, root: Path, cut: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[3] / "src"))
+    return subprocess.run(
+        [sys.executable, "-B", "-c", _CHILD_REGISTRATION, str(config.data_root), str(root), cut],
+        env=env, capture_output=True, text=True, timeout=25,
+    )
+
+
+@pytest.mark.parametrize("cut", ["staging", "prepared", "object", "committed", "commit_ack"])
+def test_registration_crash_recovery_is_idempotent(registration_root, cut: str) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    (root / "b.step").write_bytes(b"b")
+    child = _launch_registration(config, root, cut)
+    assert child.returncode == (0 if cut == "commit_ack" else 41), child.stderr
+    expected_visible = cut in ("committed", "commit_ack")
+    database = VersionControlDatabase(config)
+    with database.lifetime(), database.connect() as db:
+        assert db.execute("SELECT count(*) FROM projects").fetchone()[0] == int(expected_visible)
+        logs = [row[0] for row in db.execute("SELECT state FROM publish_operations")]
+        assert logs == {
+            "staging": [], "prepared": ["PREPARED"], "object": ["PREPARED"],
+            "committed": ["COMMITTED"], "commit_ack": [],
+        }[cut]
+    for _ in range(2):
+        with VersionControlService.open(config) as service:
+            assert len(service.list_projects()) == int(expected_visible)
+            if expected_visible:
+                [project] = service.list_projects()
+                files = service.get_snapshot_files(project.repo_id, project.head_commit_id)
+                assert {file.relative_path for file in files} == {"a.step", "b.step"}
+                for file in files:
+                    with ObjectStore(config).open_verified(project.repo_id, file.sha256) as stream:
+                        assert stream.read() == (root / file.relative_path).read_bytes()
+            assert RegistrationStaging(config.data_root).operation_ids() == ()
+    with database.lifetime(), database.connect() as db:
+        assert db.execute("SELECT count(*) FROM publish_operations").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM publish_new_objects").fetchone()[0] == 0
+    assert len(list((config.data_root / "repositories").glob("*/objects/*/*"))) == (
+        2 if expected_visible else 0
+    )
+
+
+def test_second_object_failure_compensates_first(registration_root, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    (root / "b.step").write_bytes(b"b")
+    original = ObjectStore.publish_staged
+    calls = 0
+
+    def fail_second(self, *args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise VersionControlError("STORAGE_ERROR", "模拟发布失败")
+        return original(self, *args)
+
+    monkeypatch.setattr(ObjectStore, "publish_staged", fail_second)
+    with VersionControlService.open(config) as service:
+        with pytest.raises(VersionControlError, match="模拟发布失败"):
+            service.register_project("fail", root, ("step",), Task())
+        assert service.list_projects() == []
+    assert not list((config.data_root / "repositories").glob("*/objects/*/*"))
+    assert RegistrationStaging(config.data_root).operation_ids() == ()
+
+
+def test_unreadable_settlement_keeps_evidence_and_blocks_new_writes(
+    registration_root, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    with VersionControlService.open(config) as service:
+        unaffected = root.parent / "existing"
+        unaffected.mkdir()
+        previous = service.register_project("existing", unaffected, ("step",), Task())
+
+        def fail(*args, **kwargs):
+            raise VersionControlError("REPOSITORY_ERROR", "模拟提交或查询异常")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(VersionRegistration, "_commit", fail)
+            patch.setattr(VersionRegistration, "_state", fail)
+            with pytest.raises(VersionControlError, match="无法确认注册结果"):
+                service.register_project("pending", root, ("step",), Task())
+        assert service.get_history(previous.repo_id) == [previous]
+        assert RegistrationStaging(config.data_root).operation_ids()
+        with pytest.raises(VersionControlError, match="待恢复"):
+            service.register_project("blocked", root, ("step",), Task())
+    with VersionControlService.open(config) as service:
+        assert len(service.list_projects()) == 1
+        assert RegistrationStaging(config.data_root).operation_ids() == ()
+
+
+def test_committed_cleanup_failure_keeps_success(registration_root, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, root = registration_root
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise PermissionError("simulated cleanup failure")
+
+        patch.setattr(RegistrationStaging, "cleanup", fail)
+        with VersionControlService.open(config) as service:
+            result = service.register_project("committed", root, ("step",), Task())
+            assert service.get_history(result.repo_id) == [result]
+    assert RegistrationStaging(config.data_root).operation_ids()
+    with VersionControlService.open(config) as service:
+        assert service.get_history(result.repo_id) == [result]
+        assert RegistrationStaging(config.data_root).operation_ids() == ()

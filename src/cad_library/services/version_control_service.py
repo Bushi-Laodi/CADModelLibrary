@@ -49,6 +49,7 @@ class VersionControlService:
         self._registration = VersionRegistration(config, database)
         self._registration_slot = Condition()
         self._registering: set[str] = set()
+        self._registration.recover()
 
     @classmethod
     @contextmanager
