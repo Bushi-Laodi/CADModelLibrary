@@ -47,7 +47,6 @@ from cad_library.contracts import (
 from cad_library.exceptions import CadLibraryError, DuplicateModelError
 from cad_library.ui.dialogs import ModelMetadataDialog
 from cad_library.ui.thumbnail_workflow import ThumbnailWorkflow
-from cad_library.ui.version_control.mock_service import MockVersionControlService
 from cad_library.ui.version_control.workspace import VersionControlWorkspace
 from cad_library.ui.widgets.model_preview import ModelPreviewWidget
 
@@ -243,13 +242,19 @@ class MainWindow(QMainWindow):
         """Replace the P6 VersionControlPort backing the version control page."""
         if self._is_closing or self._shutdown_completed:
             return
+        if service is None:  # type: ignore[comparison-overlap]
+            self.set_version_control_unavailable("工程版本管理服务未提供，无法启用。")
+            return
         old_workspace = self._vc_workspace
         new_workspace = VersionControlWorkspace(service, self._module_stack)
         self._module_stack.removeWidget(old_workspace)
         self._module_stack.addWidget(new_workspace)
         self._vc_workspace = new_workspace
-        old_workspace.begin_shutdown()
-        old_workspace.deleteLater()
+        if old_workspace.is_shutdown:
+            old_workspace.deleteLater()
+        else:
+            old_workspace.shutdown_finished.connect(old_workspace.deleteLater)
+            old_workspace.begin_shutdown()
         if self._active_module == "version_control":
             self._module_stack.setCurrentWidget(self._vc_workspace)
             self._vc_workspace.ensure_loaded()
@@ -443,9 +448,7 @@ class MainWindow(QMainWindow):
             # Create the destination HWND before reparenting the native VTK subtree.
             # Without it, the library page's HWND can remain under central and cover the navigation.
             self._module_stack.winId()
-        self._vc_workspace = VersionControlWorkspace(
-            MockVersionControlService(), self._module_stack
-        )
+        self._vc_workspace = VersionControlWorkspace(None, self._module_stack)
         self._module_stack.addWidget(self._library_page)
         self._module_stack.addWidget(self._vc_workspace)
         self._module_stack.setCurrentWidget(self._library_page)
