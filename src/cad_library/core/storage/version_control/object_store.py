@@ -1,6 +1,6 @@
 """Immutable, repository-local objects containing complete original bytes."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -12,8 +12,9 @@ from cad_library.contracts import TaskContext
 from cad_library.core.storage.version_control import windows
 from cad_library.core.storage.version_control.hashing import check_cancelled, digest_stream
 from cad_library.core.storage.version_control.paths import (
-    directory_chain, local_path, object_relative_path, regular_file,
+    directory_chain, local_path, object_relative_path, regular_file, verify_child,
 )
+from cad_library.core.storage.version_control.registration_staging import RegistrationStaging, StagedObject
 from cad_library.exceptions import VersionControlError
 
 
@@ -88,14 +89,75 @@ class ObjectStore:
     ) -> None:
         target = self._path(repo_id, sha256)
         with directory_chain(target.parent, create=True) as target_dir:
-            stage_volume, _ = windows.final_volume_path(stage_dir)
-            target_volume, _ = windows.final_volume_path(target_dir)
-            if stage_volume != target_volume:
-                raise VersionControlError("UNSAFE_PATH", "Objects must be staged on the destination volume.")
             check_cancelled(task)
-            try:
-                os.rename(staged, target)
-            except FileExistsError:
-                # Once the publish attempt begins, report its actual result.
-                with self.open_verified(repo_id, sha256, size_bytes=size):
-                    pass
+            self._rename_or_reuse(staged, stage_dir, target, target_dir, repo_id, sha256, size)
+
+    def _rename_or_reuse(
+        self, staged: Path, stage_dir: int, target: Path, target_dir: int,
+        repo_id: str, sha256: str, size: int,
+    ) -> bool:
+        stage_volume, _ = windows.final_volume_path(stage_dir)
+        target_volume, _ = windows.final_volume_path(target_dir)
+        if stage_volume != target_volume:
+            raise VersionControlError("UNSAFE_PATH", "对象与暂存文件必须在同一卷。")
+        try:
+            os.rename(staged, target)
+        except FileExistsError:
+            with self.open_verified(repo_id, sha256, size_bytes=size):
+                pass
+            return False
+        return True
+
+    def publish_staged(self, repo_id: str, staged: StagedObject) -> bool:
+        """Publish a durable staged object after PREPARED. No cancellation point."""
+        target = self._path(repo_id, staged.sha256)
+        staging = RegistrationStaging(self._root)
+        operation_id = staging.validate_payload(staged.path)
+        try:
+            with (
+                staging.hold_operation(operation_id) as (_, stage_dir),
+                directory_chain(target.parent, create=True) as target_dir,
+            ):
+                with windows.open_reader(staged.path) as source:
+                    self._verify_managed_file(stage_dir, source, staged.path.name)
+                    handle = windows.stream_handle(source)
+                    if (
+                        windows.file_identity(handle) != staged.file_id
+                        or os.fstat(source.fileno()).st_size != staged.size_bytes
+                    ):
+                        raise VersionControlError("STORAGE_ERROR", "暂存对象身份或大小已变化。")
+                published = self._rename_or_reuse(
+                    staged.path, stage_dir, target, target_dir, repo_id, staged.sha256, staged.size_bytes,
+                )
+                if published:
+                    with self.open_verified(repo_id, staged.sha256, size_bytes=staged.size_bytes) as source:
+                        self._verify_managed_file(target_dir, source, target.name)
+                        if windows.file_identity(windows.stream_handle(source)) != staged.file_id:
+                            raise VersionControlError("STORAGE_ERROR", "无法确认已发布对象身份。")
+                return published
+        except OSError as exc:
+            raise VersionControlError("STORAGE_ERROR", "无法发布注册对象。") from exc
+
+    @staticmethod
+    def _verify_managed_file(parent: int, stream: BinaryIO, name: str) -> None:
+        verify_child(parent, windows.stream_handle(stream), name)
+        if os.fstat(stream.fileno()).st_nlink != 1:
+            raise VersionControlError("UNSAFE_PATH", "受管对象不能是硬链接。")
+
+    def compensate(
+        self, repo_id: str, sha256: str, staged_file_id: str, *, is_referenced: Callable[[], bool],
+    ) -> bool:
+        """Remove an owned, unreferenced object while the caller excludes reference writes."""
+        target = self._path(repo_id, sha256)
+        try:
+            with directory_chain(target.parent) as directory, windows.open_reader(target, delete=True) as file:
+                handle = windows.stream_handle(file)
+                self._verify_managed_file(directory, file, target.name)
+                if windows.file_identity(handle) != staged_file_id or is_referenced():
+                    return False
+                windows.delete_on_close(handle)
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise VersionControlError("STORAGE_ERROR", "无法安全清理发布对象。") from exc

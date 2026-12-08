@@ -33,6 +33,9 @@ if os.name == "nt":
                  w.DWORD, w.DWORD, w.LPVOID)
     _final_path = _api("GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR,
                       w.DWORD, w.DWORD)
+    _set_info = _api("SetFileInformationByHandle", w.BOOL, w.HANDLE, ct.c_int, w.LPVOID, w.DWORD)
+    _compare = _api("CompareStringOrdinal", ct.c_int, w.LPCWSTR, ct.c_int,
+                    w.LPCWSTR, ct.c_int, w.BOOL)
 
 
 class _Overlapped(ct.Structure):
@@ -40,6 +43,10 @@ class _Overlapped(ct.Structure):
         ("internal", ct.c_size_t), ("internal_high", ct.c_size_t),
         ("offset", w.DWORD), ("offset_high", w.DWORD), ("event", w.HANDLE),
     ]
+
+
+class _FileIdInfo(ct.Structure):
+    _fields_ = [("volume_serial", ct.c_uint64), ("file_id", ct.c_ubyte * 16)]
 
 
 def require_ntfs(anchor: str) -> None:
@@ -52,9 +59,11 @@ def require_ntfs(anchor: str) -> None:
         raise VersionControlError("UNSAFE_PATH", "A local NTFS volume is required.")
 
 
-def _open(path: Path, *, directory: bool, lock_file: bool = False) -> int:
+def _open(path: Path, *, directory: bool, lock_file: bool = False, delete: bool = False) -> int:
     read_data, write_data = 0x80000000, 0x40000000
     access = 0 if directory else read_data | (write_data if lock_file else 0)
+    if delete:
+        access |= 0x00010000  # DELETE
     share = 3 if directory or lock_file else 1  # never share DELETE
     # OPEN_REPARSE_POINT prevents following the final component.
     flags = 0x00200000 | 0x02000000
@@ -77,8 +86,8 @@ def _open(path: Path, *, directory: bool, lock_file: bool = False) -> int:
 
 
 @contextmanager
-def hold_directory(path: Path) -> Iterator[int]:
-    handle = _open(path, directory=True)
+def hold_directory(path: Path, *, delete: bool = False) -> Iterator[int]:
+    handle = _open(path, directory=True, delete=delete)
     try:
         yield handle
     finally:
@@ -101,9 +110,29 @@ def final_volume_path(handle: int) -> tuple[str, PureWindowsPath]:
         buffer = ct.create_unicode_buffer(length)
 
 
+def file_identity(handle: int) -> str:
+    """Stable volume GUID and full 128-bit NTFS file identity."""
+    info = _FileIdInfo()
+    if not _info(handle, 18, ct.byref(info), ct.sizeof(info)):  # FileIdInfo
+        raise ct.WinError(ct.get_last_error())
+    volume, _ = final_volume_path(handle)
+    return f"{volume}:{bytes(info.file_id).hex()}"
+
+
+def stream_handle(stream: BinaryIO) -> int:
+    return msvcrt.get_osfhandle(stream.fileno())
+
+
+def compare_names(left: str, right: str) -> int:
+    order = _compare(left, -1, right, -1, True)
+    if not order:
+        raise ct.WinError(ct.get_last_error())
+    return order - 2
+
+
 @contextmanager
-def open_reader(path: Path) -> Iterator[BinaryIO]:
-    handle = _open(path, directory=False)
+def open_reader(path: Path, *, delete: bool = False) -> Iterator[BinaryIO]:
+    handle = _open(path, directory=False, delete=delete)
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
@@ -116,6 +145,13 @@ def open_reader(path: Path) -> Iterator[BinaryIO]:
         raise
     with stream:
         yield stream
+
+
+def delete_on_close(handle: int) -> None:
+    """Mark the already verified file handle for deletion, without reopening its path."""
+    dispose = w.BOOL(True)
+    if not _set_info(handle, 4, ct.byref(dispose), ct.sizeof(dispose)):  # FileDispositionInfo
+        raise ct.WinError(ct.get_last_error())
 
 
 @contextmanager

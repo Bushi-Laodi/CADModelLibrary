@@ -20,7 +20,7 @@ def check_cancelled(task: TaskContext | None) -> None:
 
 def digest_stream(
     source: BinaryIO, task: TaskContext | None = None, *,
-    output: BinaryIO | None = None, phase: str = "hash",
+    output: BinaryIO | None = None, phase: str = "hash", source_error: str = "STORAGE_ERROR",
 ) -> tuple[str, int]:
     """Hash an open file and report bytes actually read."""
     try:
@@ -36,7 +36,11 @@ def digest_stream(
             if not chunk:
                 break
             if output is not None:
-                output.write(chunk)
+                try:
+                    if output.write(chunk) != len(chunk):
+                        raise OSError("Incomplete staging write.")
+                except OSError as exc:
+                    raise VersionControlError("STORAGE_ERROR", "无法写入暂存文件。") from exc
             digest.update(chunk)
             size += len(chunk)
             if task is not None:
@@ -44,10 +48,10 @@ def digest_stream(
         check_cancelled(task)
         after = os.fstat(source.fileno())
         if size != before.st_size or size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-            raise VersionControlError("STORAGE_ERROR", "The file changed during hashing.")
+            raise VersionControlError(source_error, "读取期间文件发生变化。")
         return digest.hexdigest(), size
     except OSError as exc:
-        raise VersionControlError("STORAGE_ERROR", "Could not process file contents.") from exc
+        raise VersionControlError(source_error, "无法读取文件内容。") from exc
 
 
 def hash_file(path: Path, task: TaskContext | None = None) -> tuple[str, int]:

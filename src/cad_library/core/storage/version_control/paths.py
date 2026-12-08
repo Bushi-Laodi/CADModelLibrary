@@ -1,7 +1,8 @@
 """Validate Windows paths and hold directory chains during storage operations."""
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, ExitStack
+from functools import cmp_to_key
 from pathlib import Path
 import re
 import stat
@@ -50,24 +51,50 @@ def object_relative_path(repo_id: str, sha256: str) -> str:
     return f"repositories/{repo_id}/objects/{sha256[:2]}/{sha256}"
 
 
+def check_sibling_names(names: Iterable[str]) -> None:
+    entries = list(names)
+    for name in entries:
+        _validate_component(name)
+    entries.sort(key=cmp_to_key(windows.compare_names))
+    for left, right in zip(entries, entries[1:]):
+        if windows.compare_names(left, right) == 0:
+            raise VersionControlError("UNSAFE_PATH", "目录中存在 Windows 等价名称冲突。")
+
+
+def verify_child(parent: int, child: int, name: str | None = None) -> None:
+    """Verify direct parentage using open handles and normalized volume paths."""
+    parent_volume, parent_path = windows.final_volume_path(parent)
+    child_volume, child_path = windows.final_volume_path(child)
+    if (
+        parent_volume != child_volume or child_path.parent.parts != parent_path.parts
+        or (name is not None and child_path.name != name)
+    ):
+        raise VersionControlError("UNSAFE_PATH", "条目不属于预期的目录。")
+
+
 @contextmanager
-def directory_chain(path: Path, *, create: bool = False) -> Iterator[int]:
+def directory_chain(path: Path, *, create: bool = False, delete_leaf: bool = False) -> Iterator[int]:
     """Open each directory without following a reparse point or sharing delete."""
     local_path(path)
     windows.require_ntfs(path.anchor)
     with ExitStack() as held:
+        previous: int | None = None
         for directory in (*reversed(path.parents), path):
+            delete = delete_leaf and directory == path
             try:
-                handle = held.enter_context(windows.hold_directory(directory))
+                handle = held.enter_context(windows.hold_directory(directory, delete=delete))
             except FileNotFoundError:
                 if not create:
                     raise
                 directory.mkdir(exist_ok=True)
-                handle = held.enter_context(windows.hold_directory(directory))
-            if directory == Path(path.anchor):
+                handle = held.enter_context(windows.hold_directory(directory, delete=delete))
+            if previous is None:
                 _, physical = windows.final_volume_path(handle)
                 if physical.parts:
                     raise VersionControlError("UNSAFE_PATH", "A physical volume root is required.")
+            else:
+                verify_child(previous, handle)
+            previous = handle
         yield handle
 
 
