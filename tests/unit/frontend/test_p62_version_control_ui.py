@@ -407,3 +407,89 @@ def test_register_during_page_switch_settles_without_hijacking_view(
     finally:
         release.set()
         _shutdown_workspace(workspace)
+
+
+# ==============================================================================
+# Stage 3: File Type Configuration UI
+# ==============================================================================
+
+
+def test_file_types_config_modify_and_same_config_skips_request(
+    qapp: QApplication,
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+        initial_gen = workspace.controller.config_generation("repo-engine")
+
+        # 1. Identical config skips backend call
+        dlg_same = workspace.open_file_types_dialog()
+        assert dlg_same is not None
+        _pump_until(lambda: dlg_same.state == "ready")
+        assert dlg_same.available_file_type_ids() == ["step", "stl"]
+        assert dlg_same.selected_file_type_ids() == ["step", "stl"]
+
+        dlg_same.trigger_save()
+        qapp.processEvents()
+        assert not dlg_same.isVisible()
+        assert service.update_file_types_calls == []
+        assert workspace.controller.config_generation("repo-engine") == initial_gen
+
+        # 2. Empty selection rejected locally
+        dlg_edit = workspace.open_file_types_dialog()
+        assert dlg_edit is not None
+        _pump_until(lambda: dlg_edit.state == "ready")
+        dlg_edit.set_file_type_checked("step", False)
+        dlg_edit.set_file_type_checked("stl", False)
+        dlg_edit.trigger_save()
+        assert "至少保留一种" in dlg_edit.error_text
+        assert service.update_file_types_calls == []
+
+        # 3. Valid change saves via worker and bumps config_gen
+        dlg_edit.set_file_type_checked("step", True)
+        dlg_edit.trigger_save()
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.file_type_ids == ("step",)
+        )
+        assert not dlg_edit.isVisible()
+        assert service.update_file_types_calls == [("repo-engine", ("step",))]
+        assert workspace.controller.config_generation("repo-engine") == initial_gen + 1
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_file_types_config_failure_preserves_selection(qapp: QApplication) -> None:
+    from cad_library.exceptions import VersionControlError
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    service.update_file_types_error = VersionControlError(
+        "REPOSITORY_BUSY", "仓库正在执行其他写操作，请稍后重试。"
+    )
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+        dlg = workspace.open_file_types_dialog()
+        assert dlg is not None
+        _pump_until(lambda: dlg.state == "ready")
+        dlg.set_file_type_checked("stl", False)
+        dlg.trigger_save()
+
+        _pump_until(lambda: dlg.state == "ready" and "其他写操作" in dlg.error_text)
+        assert dlg.selected_file_type_ids() == ["step"]
+        assert dlg.isVisible()
+        dlg.reject()
+    finally:
+        _shutdown_workspace(workspace)

@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 
 from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
 from cad_library.ui.version_control.controller import VersionControlController
-from cad_library.ui.version_control.dialogs import RegisterProjectDialog
+from cad_library.ui.version_control.dialogs import FileTypesDialog, RegisterProjectDialog
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
 
@@ -65,6 +65,7 @@ class VersionControlWorkspace(QWidget):
         self._initial_load_started: bool = False
         self._projects_count: int = 0
         self._register_dialog: RegisterProjectDialog | None = None
+        self._file_types_dialog: FileTypesDialog | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -124,6 +125,7 @@ class VersionControlWorkspace(QWidget):
         self._project_list_page.new_project_requested.connect(self.open_register_dialog)
 
         self._project_page.refresh_requested.connect(self.open_project)
+        self._project_page.file_types_requested.connect(self.open_file_types_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
 
@@ -143,6 +145,8 @@ class VersionControlWorkspace(QWidget):
         self._controller.commit_detail_failed.connect(self._on_commit_detail_failed)
 
         self._controller.register_succeeded.connect(self._on_register_succeeded)
+        self._controller.file_types_updated.connect(self._on_file_types_updated)
+        self._controller.repo_busy_changed.connect(self._on_repo_busy_changed)
 
         self._controller.shutdown_finished.connect(self.shutdown_finished)
 
@@ -224,6 +228,39 @@ class VersionControlWorkspace(QWidget):
             self.open_project(commit.repo_id)
         else:
             self._footer_label.setText(f"工程注册完成（V{commit.version_number}），已刷新列表")
+
+    def open_file_types_dialog(self, _repo_id: str | None = None) -> FileTypesDialog | None:
+        """Open the file type configuration dialog for the active project."""
+        project = self._project_page.project
+        if project is None or self._controller.is_repo_busy(project.repo_id):
+            return None
+        if self._file_types_dialog is not None and self._file_types_dialog.isVisible():
+            self._file_types_dialog.raise_()
+            self._file_types_dialog.activateWindow()
+            return self._file_types_dialog
+
+        dialog = FileTypesDialog(self._controller, project, parent=self)
+        dialog.finished.connect(self._on_file_types_dialog_closed)
+        self._file_types_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_file_types_dialog_closed(self, _result: int) -> None:
+        self._file_types_dialog = None
+
+    def _on_file_types_updated(
+        self, repo_id: str, project: ProjectRecord, _config_gen: int
+    ) -> None:
+        if self._controller.active_repo_id == repo_id:
+            self._project_page.set_project(project)
+            self._footer_label.setText(
+                f"{project.name} · 文件类型配置已更新，旧扫描结果已清除"
+            )
+        self.refresh_projects()
+
+    def _on_repo_busy_changed(self, repo_id: str, is_busy: bool) -> None:
+        if self._controller.active_repo_id == repo_id:
+            self._project_page.set_repo_busy(is_busy)
 
     def begin_shutdown(self) -> None:
         if self._register_dialog is not None:
