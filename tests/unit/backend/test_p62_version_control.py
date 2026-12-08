@@ -419,6 +419,31 @@ def test_committed_cleanup_failure_keeps_success(registration_root, monkeypatch:
         assert RegistrationStaging(config.data_root).operation_ids() == ()
 
 
+def test_strict_startup_reports_cleanup_failure_for_owned_unlogged_staging(
+    registration_root, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, _ = registration_root
+    staging = RegistrationStaging(config.data_root)
+    operation_id = uuid4().hex
+    with VersionControlDatabase(config).lifetime():
+        staging.create(operation_id)
+
+    def fail(*args):
+        raise PermissionError("simulated owned staging cleanup failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RegistrationStaging, "cleanup", fail)
+        with pytest.raises(VersionControlError) as error:
+            with VersionControlService.open(config, require_recovered=True):
+                pytest.fail("Desktop startup must complete known registration cleanup.")
+        assert error.value.code == "STORAGE_ERROR"
+        assert isinstance(error.value.__cause__, PermissionError)
+    assert staging.path_for(operation_id).is_dir()
+    with VersionControlService.open(config, require_recovered=True) as service:
+        assert service.list_projects() == []
+    assert not staging.path_for(operation_id).exists()
+
+
 def test_scan_reports_four_ordered_statuses_and_removal_reasons(registration_root) -> None:
     config, root = registration_root
     for name in ("moved.step", "changed.step", "same.STP", "gone.step", "disabled.stl"):

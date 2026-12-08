@@ -151,9 +151,17 @@ class VersionRegistration:
             return failure if failure is not None else exc
         for operation_id in sorted(orphan_ids):
             try:
-                self._staging.cleanup(operation_id)
+                with self._staging.hold_operation(operation_id):
+                    pass
             except (OSError, VersionControlError) as exc:
                 _LOG.warning("P6 unlogged staging retained for %s (%s)", operation_id, type(exc).__name__)
+                continue
+            try:
+                self._staging.cleanup(operation_id)
+            except (OSError, VersionControlError) as exc:
+                _LOG.warning("P6 owned staging cleanup deferred for %s (%s)", operation_id, type(exc).__name__)
+                if failure is None:
+                    failure = exc
         return failure
 
     def _verify_committed(self, operation: _Operation) -> None:
