@@ -6,6 +6,7 @@ from cad_library.ui.version_control.mock_service import MockVersionControlServic
 from cad_library.ui.version_control.preview_panel import VersionControlPreviewPanel
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
+from cad_library.ui.version_control.wiring import VersionControlRuntime, format_p6_init_error
 from cad_library.ui.version_control.workspace import VersionControlWorkspace
 
 __all__ = [
@@ -15,5 +16,7 @@ __all__ = [
     "ProjectVersionPage",
     "VersionControlController",
     "VersionControlPreviewPanel",
+    "VersionControlRuntime",
     "VersionControlWorkspace",
+    "format_p6_init_error",
 ]
