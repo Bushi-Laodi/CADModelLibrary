@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +21,7 @@ from PyQt6.QtWidgets import (
 
 from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
 from cad_library.ui.version_control.controller import VersionControlController
+from cad_library.ui.version_control.dialogs import RegisterProjectDialog
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
 
@@ -62,6 +64,7 @@ class VersionControlWorkspace(QWidget):
         self._current_view: WorkspaceView = "list"
         self._initial_load_started: bool = False
         self._projects_count: int = 0
+        self._register_dialog: RegisterProjectDialog | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -118,6 +121,7 @@ class VersionControlWorkspace(QWidget):
     def _connect_signals(self) -> None:
         self._project_list_page.project_selected.connect(self.open_project)
         self._project_list_page.refresh_requested.connect(self.refresh_projects)
+        self._project_list_page.new_project_requested.connect(self.open_register_dialog)
 
         self._project_page.refresh_requested.connect(self.open_project)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
@@ -137,6 +141,8 @@ class VersionControlWorkspace(QWidget):
         self._controller.commit_detail_loading.connect(self._on_commit_detail_loading)
         self._controller.commit_detail_loaded.connect(self._on_commit_detail_loaded)
         self._controller.commit_detail_failed.connect(self._on_commit_detail_failed)
+
+        self._controller.register_succeeded.connect(self._on_register_succeeded)
 
         self._controller.shutdown_finished.connect(self.shutdown_finished)
 
@@ -186,7 +192,42 @@ class VersionControlWorkspace(QWidget):
         self._stack.setCurrentWidget(self._project_page)
         self._controller.open_project(repo_id)
 
+    def open_register_dialog(
+        self,
+        *,
+        directory_picker: Callable[[QWidget, str], str] | None = None,
+    ) -> RegisterProjectDialog:
+        """Open the new project registration dialog."""
+        if self._register_dialog is not None and self._register_dialog.isVisible():
+            self._register_dialog.raise_()
+            self._register_dialog.activateWindow()
+            return self._register_dialog
+
+        dialog = RegisterProjectDialog(
+            self._controller,
+            directory_picker=directory_picker,
+            parent=self,
+        )
+        dialog.finished.connect(self._on_register_dialog_closed)
+        self._register_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_register_dialog_closed(self, _result: int) -> None:
+        self._register_dialog = None
+
+    def _on_register_succeeded(
+        self, _task_id: int, commit: CommitRecord, origin_still_active: bool
+    ) -> None:
+        self.refresh_projects()
+        if origin_still_active and not self._controller.is_closing:
+            self.open_project(commit.repo_id)
+        else:
+            self._footer_label.setText(f"工程注册完成（V{commit.version_number}），已刷新列表")
+
     def begin_shutdown(self) -> None:
+        if self._register_dialog is not None:
+            self._register_dialog.trigger_cancel()
         self._controller.begin_shutdown()
 
     def showEvent(self, event: QShowEvent) -> None:

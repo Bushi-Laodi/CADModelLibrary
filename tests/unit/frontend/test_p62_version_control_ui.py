@@ -146,3 +146,264 @@ def test_controller_repo_mutex_and_stale_scan_filtering_and_shutdown(
         scan_release.set()
         controller.begin_shutdown()
         _pump_until(lambda: controller.is_shutdown)
+
+
+# ==============================================================================
+# Stage 2: Project Registration UI
+# ==============================================================================
+
+
+def _shutdown_workspace(workspace: Any) -> None:
+    workspace.begin_shutdown()
+    _pump_until(lambda: workspace.is_shutdown)
+
+
+def test_register_dialog_validation_picker_and_types(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    picked_dir = tmp_path / "PumpAssembly"
+    picked_dir.mkdir()
+    try:
+        workspace.ensure_loaded()
+        _pump_until(lambda: workspace.project_list_page.state == "ready")
+
+        dlg = workspace.open_register_dialog(
+            directory_picker=lambda _p, _cap: str(picked_dir)
+        )
+        _pump_until(lambda: dlg.state == "ready")
+
+        assert dlg.available_file_type_ids() == ["step", "stl"]
+        assert dlg.selected_file_type_ids() == ["step", "stl"]
+
+        dlg.set_project_name("   ")
+        dlg.trigger_submit()
+        assert "工程名称" in dlg.error_text
+
+        dlg.set_project_name("")
+        dlg.trigger_browse()
+        assert dlg.root_path_text() == str(picked_dir)
+        assert dlg.project_name() == "PumpAssembly"
+
+        dlg.set_file_type_checked("step", False)
+        dlg.set_file_type_checked("stl", False)
+        dlg.trigger_submit()
+        assert "文件类型" in dlg.error_text
+
+        dlg.trigger_cancel()
+        qapp.processEvents()
+        assert not dlg.isVisible()
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_register_empty_project_succeeds_and_navigates_to_v1(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService(empty=True)
+    workspace = VersionControlWorkspace(service)
+    empty_dir = tmp_path / "EmptyCADProject"
+    empty_dir.mkdir()
+    try:
+        workspace.ensure_loaded()
+        _pump_until(lambda: workspace.project_list_page.state == "empty")
+
+        dlg = workspace.open_register_dialog(
+            directory_picker=lambda _p, _cap: str(empty_dir)
+        )
+        _pump_until(lambda: dlg.state == "ready")
+
+        dlg.trigger_browse()
+        dlg.set_project_name("空工程测试")
+        dlg.set_file_type_checked("stl", False)
+        dlg.trigger_submit()
+
+        _pump_until(
+            lambda: workspace.current_view == "project"
+            and workspace.project_page.project is not None
+            and workspace.project_page.project.name == "空工程测试"
+            and workspace.project_page.history_tree.commit_versions() == [1]
+        )
+
+        proj = workspace.project_page.project
+        assert proj is not None
+        assert proj.file_count == 0
+        assert proj.file_type_ids == ("step",)
+        assert not dlg.isVisible()
+
+        workspace.show_project_list()
+        _pump_until(lambda: len(workspace.project_list_page.projects) == 1)
+        assert workspace.project_list_page.projects[0].repo_id == proj.repo_id
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_register_failure_preserves_form_inputs(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from cad_library.exceptions import VersionControlError
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    service.register_error = VersionControlError(
+        "ROOT_ALREADY_BOUND", "该工程目录已绑定到其他工程。"
+    )
+    workspace = VersionControlWorkspace(service)
+    target_dir = tmp_path / "DuplicateRoot"
+    target_dir.mkdir()
+    try:
+        workspace.ensure_loaded()
+        _pump_until(lambda: workspace.project_list_page.state == "ready")
+
+        dlg = workspace.open_register_dialog()
+        _pump_until(lambda: dlg.state == "ready")
+
+        dlg.set_project_name("重复目录工程")
+        dlg.set_root_path(str(target_dir))
+        dlg.set_file_type_checked("stl", False)
+        dlg.trigger_submit()
+
+        _pump_until(lambda: dlg.state == "ready" and "已绑定" in dlg.error_text)
+        assert dlg.project_name() == "重复目录工程"
+        assert dlg.root_path_text() == str(target_dir)
+        assert dlg.selected_file_type_ids() == ["step"]
+        assert dlg.isVisible()
+        dlg.trigger_cancel()
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_register_cancel_button_x_esc_and_publish_cutoff(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from PyQt6.QtGui import QCloseEvent
+
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    dir_a = tmp_path / "CancelBtn"
+    dir_b = tmp_path / "CancelXEsc"
+    dir_c = tmp_path / "PublishCutoff"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir()
+
+    try:
+        workspace.ensure_loaded()
+        _pump_until(lambda: workspace.project_list_page.state == "ready")
+
+        # 1. Cancel via button
+        started = threading.Event()
+        release = threading.Event()
+        service.register_gate = (started, release)
+
+        dlg = workspace.open_register_dialog()
+        _pump_until(lambda: dlg.state == "ready")
+        dlg.set_project_name("待取消工程A")
+        dlg.set_root_path(str(dir_a))
+        dlg.trigger_submit()
+        assert started.wait(timeout=5.0)
+
+        dlg.trigger_cancel()
+        assert dlg.state == "cancelling"
+        assert "正在请求取消" in dlg.progress_text
+        assert dlg.isVisible()
+        dlg.trigger_cancel()  # Repeat cancel ignored
+        assert dlg.state == "cancelling"
+
+        release.set()
+        _pump_until(lambda: dlg.state == "ready" and "取消" in dlg.error_text)
+        assert dlg.project_name() == "待取消工程A"
+
+        # 2. Cancel via X (closeEvent) and Esc (reject)
+        started2 = threading.Event()
+        release2 = threading.Event()
+        service.register_gate = (started2, release2)
+        dlg.set_root_path(str(dir_b))
+        dlg.trigger_submit()
+        assert started2.wait(timeout=5.0)
+
+        ev = QCloseEvent()
+        dlg.closeEvent(ev)
+        assert not ev.isAccepted()
+        assert dlg.state == "cancelling"
+        dlg.reject()
+        assert dlg.isVisible()
+
+        release2.set()
+        _pump_until(lambda: dlg.state == "ready" and "取消" in dlg.error_text)
+
+        # 3. Cancel after publish cutoff settles as real success
+        service.register_gate = None
+        pub_started = threading.Event()
+        pub_release = threading.Event()
+        service.register_publish_gate = (pub_started, pub_release)
+        dlg.set_project_name("发布阶段工程")
+        dlg.set_root_path(str(dir_c))
+        dlg.trigger_submit()
+        assert pub_started.wait(timeout=5.0)
+
+        dlg.reject()
+        assert dlg.state == "cancelling"
+        pub_release.set()
+
+        _pump_until(
+            lambda: workspace.current_view == "project"
+            and workspace.project_page.project is not None
+            and workspace.project_page.project.name == "发布阶段工程"
+        )
+        assert not dlg.isVisible()
+    finally:
+        service.register_gate = None
+        service.register_publish_gate = None
+        _shutdown_workspace(workspace)
+
+
+def test_register_during_page_switch_settles_without_hijacking_view(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    started = threading.Event()
+    release = threading.Event()
+    service.register_gate = (started, release)
+
+    workspace = VersionControlWorkspace(service)
+    new_dir = tmp_path / "BackgroundRegistered"
+    new_dir.mkdir()
+    try:
+        workspace.ensure_loaded()
+        _pump_until(lambda: workspace.project_list_page.state == "ready")
+
+        dlg = workspace.open_register_dialog()
+        _pump_until(lambda: dlg.state == "ready")
+        dlg.set_project_name("切页注册工程")
+        dlg.set_root_path(str(new_dir))
+        dlg.trigger_submit()
+        assert started.wait(timeout=5.0)
+
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+
+        release.set()
+        _pump_until(
+            lambda: any(
+                p.name == "切页注册工程"
+                for p in workspace.project_list_page.projects
+            )
+        )
+        assert workspace.current_view == "project"
+        assert workspace.project_page.project is not None
+        assert workspace.project_page.project.repo_id == "repo-engine"
+    finally:
+        release.set()
+        _shutdown_workspace(workspace)

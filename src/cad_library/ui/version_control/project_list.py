@@ -126,6 +126,7 @@ class ProjectListPage(QWidget):
 
     project_selected = pyqtSignal(str)  # repo_id
     refresh_requested = pyqtSignal()
+    new_project_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -156,8 +157,9 @@ class ProjectListPage(QWidget):
 
         self._new_project_btn = QPushButton("＋ 新建工程", self)
         self._new_project_btn.setObjectName("P6PrimaryButton")
-        self._new_project_btn.setEnabled(False)
-        self._new_project_btn.setToolTip("新建工程与初始提交将在 P6.2 阶段接入")
+        self._new_project_btn.setEnabled(True)
+        self._new_project_btn.setToolTip("绑定本地 CAD 工程目录并生成 V1 初始提交")
+        self._new_project_btn.clicked.connect(self.new_project_requested)
         actions_row.addWidget(self._new_project_btn)
 
         self._refresh_btn = QPushButton("刷新", self)
@@ -189,7 +191,7 @@ class ProjectListPage(QWidget):
         empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(empty_title)
         empty_desc = QLabel(
-            "后续可在 P6.2 通过「新建工程」绑定本地 CAD 工程目录并生成 V1 初始提交。",
+            "点击上方「＋ 新建工程」绑定本地 CAD 工程目录并生成 V1 初始提交。",
             empty_page,
         )
         empty_desc.setObjectName("P6Subtitle")

@@ -1,1 +1,5 @@
-"""P6 version control modal dialogs (populated in P6.2 and P6.3)."""
+"""P6 project version control dialogs."""
+
+from cad_library.ui.version_control.dialogs.register_dialog import RegisterProjectDialog
+
+__all__ = ["RegisterProjectDialog"]
