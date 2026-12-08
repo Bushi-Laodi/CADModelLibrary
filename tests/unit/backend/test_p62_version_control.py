@@ -1,9 +1,11 @@
 """P6.2 tests on isolated Windows NTFS workspaces and application roots."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -18,6 +20,8 @@ from cad_library.core.storage.version_control.paths import (
 from cad_library.core.storage.version_control.registration_staging import RegistrationStaging, StagedObject
 from cad_library.exceptions import VersionControlError
 from cad_library.repositories.version_control.database import VersionControlDatabase
+from cad_library.repositories.version_control.projects import Projects
+from cad_library.services.version_control_service import VersionControlService
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="P6.2 requires Windows NTFS")
 
@@ -156,3 +160,110 @@ def test_unknown_staging_directory_is_preserved(tmp_path: Path) -> None:
     with pytest.raises(VersionControlError):
         staging.cleanup(operation)
     assert file.read_bytes() == b"untouched"
+
+
+@pytest.fixture
+def registration_root(tmp_path: Path) -> tuple[VersionControlConfig, Path]:
+    root = tmp_path / "CAD"
+    root.mkdir()
+    return VersionControlConfig(tmp_path / "vc"), root
+
+
+def test_empty_registration_and_offline_history(registration_root) -> None:
+    config, root = registration_root
+    with VersionControlService.open(config) as service:
+        version = service.register_project("  工程  ", root, ["step"], Task())
+        project = service.get_project(version.repo_id)
+        assert project.name == "工程" and project.head_commit_id == version.commit_id
+        assert (version.version_number, version.parent_commit_id, version.message) == (1, None, "初始化工程")
+        assert version.file_count == 0 and version.changes.added == 0
+        root.rmdir()
+        assert service.get_project(version.repo_id).workspace_status == "UNAVAILABLE"
+        assert service.get_history(version.repo_id) == [version]
+        assert service.get_commit_detail(version.repo_id, version.commit_id).file_changes == ()
+        assert service.get_snapshot_files(version.repo_id, version.commit_id) == ()
+
+
+def test_v1_is_atomic_and_objects_are_deduplicated(registration_root, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, root = registration_root
+    (root / "Assembly").mkdir()
+    (root / "Assembly" / "A.STP").write_bytes(b"same")
+    (root / "A.step").write_bytes(b"same")
+    (root / "mesh.STL").write_bytes(b"mesh")
+    (root / "skip.txt").write_bytes(b"skip")
+    create_v1 = Projects.create_v1
+    with VersionControlService.open(config) as service:
+        def during_transaction(self, *args, **kwargs) -> None:
+            create_v1(self, *args, **kwargs)
+            assert service.list_projects() == []
+
+        monkeypatch.setattr(Projects, "create_v1", during_transaction)
+        result = service.register_project("assembly", root, ("step", "stl"), Task())
+        files = service.get_snapshot_files(result.repo_id, result.commit_id)
+        assert [item.relative_path for item in files] == ["A.step", "Assembly/A.STP", "mesh.STL"]
+        assert result.file_count == result.changes.added == 3
+        assert files[0].sha256 == files[1].sha256
+        assert len(list((config.data_root / "repositories" / result.repo_id / "objects").glob("*/*"))) == 2
+        for item in files:
+            source = (root / item.relative_path).read_bytes()
+            assert item.sha256 == hashlib.sha256(source).hexdigest()
+            with ObjectStore(config).open_verified(result.repo_id, item.sha256) as stream:
+                assert stream.read() == source
+        assert len(service.get_commit_detail(result.repo_id, result.commit_id).file_changes) == 3
+        assert RegistrationStaging(config.data_root).operation_ids() == ()
+
+
+def test_concurrent_registration_aliases(registration_root) -> None:
+    config, root = registration_root
+    barrier = Barrier(2)
+    with VersionControlService.open(config) as service, ThreadPoolExecutor(2) as workers:
+        def register(path: Path) -> str:
+            barrier.wait(timeout=10)
+            try:
+                service.register_project("same", path, ("step",), Task())
+                return "OK"
+            except VersionControlError as exc:
+                return exc.code
+
+        jobs = [workers.submit(register, path) for path in (root, root.with_name(root.name.lower()))]
+        assert sorted(job.result(timeout=15) for job in jobs) == ["OK", "ROOT_ALREADY_BOUND"]
+        assert len(service.list_projects()) == 1
+
+
+@pytest.mark.parametrize("nonempty", [False, True])
+def test_registration_cancelled_after_prepared_before_publication(registration_root, nonempty: bool) -> None:
+    config, root = registration_root
+    if nonempty:
+        (root / "a.stp").write_bytes(b"payload")
+
+    class CancelBeforePublish(Task):
+        def report_progress(self, progress: TaskProgress) -> None:
+            super().report_progress(progress)
+            if progress.phase == "发布初始版本":
+                self.cancelled = True
+
+    with VersionControlService.open(config) as service:
+        with pytest.raises(VersionControlError) as error:
+            service.register_project("v1", root, ("step",), CancelBeforePublish())
+        assert error.value.code == "CANCELLED"
+        assert service.list_projects() == []
+    assert RegistrationStaging(config.data_root).operation_ids() == ()
+    assert not list((config.data_root / "repositories").iterdir())
+
+
+def test_late_cancel_does_not_abort_v1(registration_root, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, root = registration_root
+    (root / "a.step").write_bytes(b"a")
+    (root / "b.step").write_bytes(b"b")
+    task = Task()
+    publish = ObjectStore.publish_staged
+
+    def trigger_cancel(self, *args):
+        result = publish(self, *args)
+        task.cancelled = True
+        return result
+
+    monkeypatch.setattr(ObjectStore, "publish_staged", trigger_cancel)
+    with VersionControlService.open(config) as service:
+        assert service.register_project("v1", root, ("step",), task).file_count == 2
+        assert task.cancelled

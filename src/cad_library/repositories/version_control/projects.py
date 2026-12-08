@@ -1,0 +1,120 @@
+"""SQL mapping for published projects, immutable commits and snapshots."""
+
+from dataclasses import dataclass
+from pathlib import Path
+import sqlite3
+
+from cad_library.contracts import ChangeSummary, CommitRecord, SnapshotFile
+from cad_library.exceptions import VersionControlError
+
+
+@dataclass(frozen=True)
+class Binding:
+    repo_id: str
+    name: str
+    root_path: Path
+    root_key: str
+    created_at: str
+    revision: int
+    types: tuple[str, ...]
+    head: CommitRecord
+
+
+def _record(row: sqlite3.Row) -> CommitRecord:
+    return CommitRecord(
+        row["repo_id"], row["commit_id"], row["parent_commit_id"], row["version_number"],
+        row["message"], row["created_at"], row["file_count"],
+        ChangeSummary(row["added"], row["modified"], row["deleted"], row["unchanged"]),
+    )
+
+
+class Projects:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._db = connection
+
+    def bound(self, root_key: str) -> bool:
+        return self._db.execute("SELECT 1 FROM projects WHERE root_key = ?", (root_key,)).fetchone() is not None
+
+    def binding(self, repo_id: str) -> Binding:
+        row = self._db.execute("SELECT * FROM projects WHERE repo_id = ?", (repo_id,)).fetchone()
+        if row is None:
+            raise VersionControlError("PROJECT_NOT_FOUND", "找不到指定工程。")
+        types = tuple(item[0] for item in self._db.execute(
+            "SELECT type_id FROM project_file_types WHERE repo_id = ? ORDER BY type_id", (repo_id,),
+        ))
+        if row["head_commit_id"] is None or not types:
+            raise VersionControlError("REPOSITORY_CORRUPT", "工程缺少已发布版本或文件类型。")
+        return Binding(
+            repo_id, row["name"], Path(row["root_path"]), row["root_key"], row["created_at"],
+            row["config_revision"], types, self.commit(repo_id, row["head_commit_id"]),
+        )
+
+    def bindings(self) -> list[Binding]:
+        ids = [row[0] for row in self._db.execute("SELECT repo_id FROM projects ORDER BY name, repo_id")]
+        return [self.binding(repo_id) for repo_id in ids]
+
+    def commit(self, repo_id: str, commit_id: str) -> CommitRecord:
+        row = self._db.execute(
+            "SELECT * FROM commits WHERE repo_id = ? AND commit_id = ?", (repo_id, commit_id),
+        ).fetchone()
+        if row is None:
+            raise VersionControlError("COMMIT_NOT_FOUND", "找不到指定工程的版本。")
+        return _record(row)
+
+    def history(self, repo_id: str) -> list[CommitRecord]:
+        self.binding(repo_id)
+        return [_record(row) for row in self._db.execute(
+            "SELECT * FROM commits WHERE repo_id = ? ORDER BY version_number DESC", (repo_id,),
+        )]
+
+    def snapshot(self, repo_id: str, commit_id: str) -> tuple[SnapshotFile, ...]:
+        commit = self.commit(repo_id, commit_id)
+        files = tuple(SnapshotFile(*row) for row in self._db.execute(
+            """SELECT s.relative_path, s.sha256, o.size_bytes FROM snapshot_files AS s
+               JOIN objects AS o ON o.repo_id = s.repo_id AND o.sha256 = s.sha256
+               WHERE s.repo_id = ? AND s.commit_id = ? ORDER BY s.relative_path""",
+            (repo_id, commit_id),
+        ))
+        if len(files) != commit.file_count:
+            raise VersionControlError("REPOSITORY_CORRUPT", "版本的快照文件数量不一致。")
+        return files
+
+    def removals(self, repo_id: str, commit_id: str) -> dict[str, str]:
+        return dict(self._db.execute(
+            "SELECT relative_path, removal_reason FROM commit_removals WHERE repo_id = ? AND commit_id = ?",
+            (repo_id, commit_id),
+        ))
+
+    def create_v1(
+        self, record: CommitRecord, name: str, root: Path, root_key: str,
+        types: tuple[str, ...], snapshot: tuple[SnapshotFile, ...],
+    ) -> None:
+        repo, commit, now = record.repo_id, record.commit_id, record.created_at
+        self._db.execute(
+            """INSERT INTO projects(repo_id,name,root_path,root_key,created_at,updated_at)
+               VALUES (?,?,?,?,?,?)""",
+            (repo, name, str(root), root_key, now, now),
+        )
+        self._insert_types(repo, types)
+        self._db.execute(
+            """INSERT INTO commits(repo_id,commit_id,parent_commit_id,version_number,message,created_at,
+                   file_count,added,modified,deleted,unchanged)
+               VALUES (?,?,NULL,1,?,?,?, ?,0,0,0)""",
+            (repo, commit, record.message, now, record.file_count, record.changes.added),
+        )
+        objects = {file.sha256: file.size_bytes for file in snapshot}
+        self._db.executemany(
+            "INSERT INTO objects(repo_id,sha256,size_bytes,created_at) VALUES (?,?,?,?)",
+            ((repo, digest, size, now) for digest, size in objects.items()),
+        )
+        self._db.executemany(
+            "INSERT INTO snapshot_files(repo_id,commit_id,relative_path,sha256) VALUES (?,?,?,?)",
+            ((repo, commit, file.relative_path, file.sha256) for file in snapshot),
+        )
+        self._db.execute("UPDATE projects SET head_commit_id = ? WHERE repo_id = ?", (commit, repo))
+
+    def _insert_types(self, repo_id: str, types: tuple[str, ...]) -> None:
+        self._db.executemany(
+            "INSERT INTO project_file_types(repo_id,type_id) VALUES (?,?)",
+            ((repo_id, type_id) for type_id in types),
+        )
