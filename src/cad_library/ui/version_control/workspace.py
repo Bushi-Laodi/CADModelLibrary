@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
     QFrame,
@@ -55,7 +55,7 @@ class VersionControlWorkspace(QWidget):
 
     def __init__(
         self,
-        service: VersionControlPort,
+        service: VersionControlPort | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -64,7 +64,10 @@ class VersionControlWorkspace(QWidget):
         if stylesheet:
             self.setStyleSheet(stylesheet)
 
-        self._controller = VersionControlController(service, parent=self)
+        self._service: VersionControlPort | None = service
+        self._controller: VersionControlController | None = (
+            VersionControlController(service, parent=self) if service is not None else None
+        )
         self._current_view: WorkspaceView = "list"
         self._initial_load_started: bool = False
         self._unavailable_reason: str | None = None
@@ -72,9 +75,12 @@ class VersionControlWorkspace(QWidget):
         self._register_dialog: RegisterProjectDialog | None = None
         self._file_types_dialog: FileTypesDialog | None = None
         self._scan_dialog: ScanChangesDialog | None = None
+        self._unattached_shutdown_emitted: bool = False
 
         self._build_ui()
         self._connect_signals()
+        if self._service is None:
+            self.show_unavailable("工程版本管理服务尚未连接。")
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -167,6 +173,9 @@ class VersionControlWorkspace(QWidget):
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
 
+        if self._controller is None:
+            return
+
         self._controller.projects_loading.connect(self._on_projects_loading)
         self._controller.projects_loaded.connect(self._on_projects_loaded)
         self._controller.projects_failed.connect(self._on_projects_failed)
@@ -191,7 +200,11 @@ class VersionControlWorkspace(QWidget):
     # ------------------------------------------------------------ Public API
 
     @property
-    def controller(self) -> VersionControlController:
+    def service(self) -> VersionControlPort | None:
+        return self._service
+
+    @property
+    def controller(self) -> VersionControlController | None:
         return self._controller
 
     @property
@@ -208,6 +221,8 @@ class VersionControlWorkspace(QWidget):
 
     @property
     def is_shutdown(self) -> bool:
+        if self._controller is None:
+            return self._unattached_shutdown_emitted
         return self._controller.is_shutdown
 
     @property
@@ -229,7 +244,8 @@ class VersionControlWorkspace(QWidget):
             self._register_dialog.trigger_cancel()
         if self._file_types_dialog is not None:
             self._file_types_dialog.reject()
-        self._controller.leave_project()
+        if self._controller is not None:
+            self._controller.leave_project()
         self._back_btn.hide()
         self._project_crumb.hide()
         self._unavailable_reason_label.setText(normalized)
@@ -244,7 +260,7 @@ class VersionControlWorkspace(QWidget):
             self.refresh_projects()
 
     def refresh_projects(self) -> None:
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return
         self._controller.load_projects()
 
@@ -259,7 +275,7 @@ class VersionControlWorkspace(QWidget):
             self._scan_dialog.close()
 
     def show_project_list(self) -> None:
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog()
         self._current_view = "list"
@@ -270,7 +286,7 @@ class VersionControlWorkspace(QWidget):
         self._footer_label.setText(f"{self._projects_count} 个工程")
 
     def open_project(self, repo_id: str) -> None:
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog(keep_repo_id=repo_id)
         self._current_view = "project"
@@ -286,7 +302,7 @@ class VersionControlWorkspace(QWidget):
         directory_picker: Callable[[QWidget, str], str] | None = None,
     ) -> RegisterProjectDialog | None:
         """Open the new project registration dialog."""
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return None
         if self._register_dialog is not None and self._register_dialog.isVisible():
             self._register_dialog.raise_()
@@ -317,7 +333,7 @@ class VersionControlWorkspace(QWidget):
 
     def open_file_types_dialog(self, _repo_id: str | None = None) -> FileTypesDialog | None:
         """Open the file type configuration dialog for the active project."""
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return None
         project = self._project_page.project
         if project is None or self._controller.is_repo_busy(project.repo_id):
@@ -352,7 +368,7 @@ class VersionControlWorkspace(QWidget):
 
     def open_scan_dialog(self, _repo_id: str | None = None) -> ScanChangesDialog | None:
         """Open the workspace scan dialog for the active project."""
-        if self.is_unavailable:
+        if self.is_unavailable or self._controller is None:
             return None
         project = self._project_page.project
         if project is None or self._controller.is_repo_busy(project.repo_id):
@@ -382,6 +398,11 @@ class VersionControlWorkspace(QWidget):
             self._register_dialog.trigger_cancel()
         if self._scan_dialog is not None:
             self._scan_dialog.trigger_cancel()
+        if self._controller is None:
+            if not self._unattached_shutdown_emitted:
+                self._unattached_shutdown_emitted = True
+                QTimer.singleShot(0, self.shutdown_finished.emit)
+            return
         self._controller.begin_shutdown()
 
     def showEvent(self, event: QShowEvent) -> None:

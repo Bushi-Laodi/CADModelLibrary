@@ -431,6 +431,8 @@ def test_shown_main_window_navigation_buttons_switch_default_modules(
         }
 
         QTest.mouseClick(version_button, Qt.MouseButton.LeftButton)
+        # Mock test explicitly injects MockVersionControlService (MainWindow no longer defaults to Mock)
+        window.set_version_control_service(MockVersionControlService())
         workspace = window.version_control_workspace
         assert window.active_module == "version_control"
         assert stack.currentWidget() is workspace
