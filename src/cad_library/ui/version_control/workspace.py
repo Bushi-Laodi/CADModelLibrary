@@ -21,7 +21,11 @@ from PyQt6.QtWidgets import (
 
 from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
 from cad_library.ui.version_control.controller import VersionControlController
-from cad_library.ui.version_control.dialogs import FileTypesDialog, RegisterProjectDialog
+from cad_library.ui.version_control.dialogs import (
+    FileTypesDialog,
+    RegisterProjectDialog,
+    ScanChangesDialog,
+)
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
 
@@ -66,6 +70,7 @@ class VersionControlWorkspace(QWidget):
         self._projects_count: int = 0
         self._register_dialog: RegisterProjectDialog | None = None
         self._file_types_dialog: FileTypesDialog | None = None
+        self._scan_dialog: ScanChangesDialog | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -126,6 +131,7 @@ class VersionControlWorkspace(QWidget):
 
         self._project_page.refresh_requested.connect(self.open_project)
         self._project_page.file_types_requested.connect(self.open_file_types_dialog)
+        self._project_page.scan_requested.connect(self.open_scan_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
 
@@ -180,7 +186,18 @@ class VersionControlWorkspace(QWidget):
     def refresh_projects(self) -> None:
         self._controller.load_projects()
 
+    def _dismiss_scan_dialog(self, *, keep_repo_id: str | None = None) -> None:
+        if self._scan_dialog is None:
+            return
+        if keep_repo_id is not None and self._scan_dialog.repo_id == keep_repo_id:
+            return
+        if self._scan_dialog.active_task_id is not None:
+            self._scan_dialog.trigger_cancel()
+        else:
+            self._scan_dialog.close()
+
     def show_project_list(self) -> None:
+        self._dismiss_scan_dialog()
         self._current_view = "list"
         self._controller.leave_project()
         self._back_btn.hide()
@@ -189,6 +206,7 @@ class VersionControlWorkspace(QWidget):
         self._footer_label.setText(f"{self._projects_count} 个工程")
 
     def open_project(self, repo_id: str) -> None:
+        self._dismiss_scan_dialog(keep_repo_id=repo_id)
         self._current_view = "project"
         self._back_btn.show()
         self._project_crumb.setText("› 正在加载...")
@@ -251,12 +269,37 @@ class VersionControlWorkspace(QWidget):
     def _on_file_types_updated(
         self, repo_id: str, project: ProjectRecord, _config_gen: int
     ) -> None:
+        if self._scan_dialog is not None and self._scan_dialog.repo_id == repo_id:
+            self._scan_dialog.invalidate_results(
+                "文件类型配置已更新，旧扫描结果已清除，请重新扫描。"
+            )
         if self._controller.active_repo_id == repo_id:
             self._project_page.set_project(project)
             self._footer_label.setText(
                 f"{project.name} · 文件类型配置已更新，旧扫描结果已清除"
             )
         self.refresh_projects()
+
+    def open_scan_dialog(self, _repo_id: str | None = None) -> ScanChangesDialog | None:
+        """Open the workspace scan dialog for the active project."""
+        project = self._project_page.project
+        if project is None or self._controller.is_repo_busy(project.repo_id):
+            return None
+        if self._scan_dialog is not None and self._scan_dialog.isVisible():
+            self._scan_dialog.raise_()
+            self._scan_dialog.activateWindow()
+            return self._scan_dialog
+
+        dialog = ScanChangesDialog(
+            self._controller, project.repo_id, project.name, parent=self
+        )
+        dialog.finished.connect(self._on_scan_dialog_closed)
+        self._scan_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_scan_dialog_closed(self, _result: int) -> None:
+        self._scan_dialog = None
 
     def _on_repo_busy_changed(self, repo_id: str, is_busy: bool) -> None:
         if self._controller.active_repo_id == repo_id:
@@ -265,6 +308,8 @@ class VersionControlWorkspace(QWidget):
     def begin_shutdown(self) -> None:
         if self._register_dialog is not None:
             self._register_dialog.trigger_cancel()
+        if self._scan_dialog is not None:
+            self._scan_dialog.trigger_cancel()
         self._controller.begin_shutdown()
 
     def showEvent(self, event: QShowEvent) -> None:

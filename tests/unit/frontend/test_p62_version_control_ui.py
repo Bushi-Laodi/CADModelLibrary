@@ -493,3 +493,256 @@ def test_file_types_config_failure_preserves_selection(qapp: QApplication) -> No
         dlg.reject()
     finally:
         _shutdown_workspace(workspace)
+
+
+# ==============================================================================
+# Stage 4: Workspace Scan Progress & 4-Group Result UI
+# ==============================================================================
+
+
+def _collect_leaf_paths(item) -> list[tuple[str, str]]:
+    """Collect (relative_path, reason_text) pairs from leaf file items under a tree node."""
+    from PyQt6.QtCore import Qt
+
+    results: list[tuple[str, str]] = []
+    for idx in range(item.childCount()):
+        child = item.child(idx)
+        data = child.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and data and data[0] == "file":
+            results.append((child.text(1), child.text(2)))
+        else:
+            results.extend(_collect_leaf_paths(child))
+    return results
+
+
+def test_scan_four_groups_lazy_unchanged_removal_reasons_and_no_commit_button(
+    qapp: QApplication,
+) -> None:
+    from PyQt6.QtWidgets import QPushButton
+
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+
+        # Configure only "step" so STL files produce TRACKING_DISABLED in scan
+        dlg_cfg = workspace.open_file_types_dialog()
+        assert dlg_cfg is not None
+        _pump_until(lambda: dlg_cfg.state == "ready")
+        dlg_cfg.set_file_type_checked("stl", False)
+        dlg_cfg.trigger_save()
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.file_type_ids == ("step",)
+        )
+
+        dlg = workspace.open_scan_dialog()
+        assert dlg is not None
+        _pump_until(lambda: dlg.state == "result")
+
+        assert dlg.preview is not None
+        assert not dlg.is_zero_diff_visible
+
+        # 4 summary counters match preview summary
+        s = dlg.preview.summary
+        assert dlg.summary_texts() == (
+            f"新增 {s.added}",
+            f"修改 {s.modified}",
+            f"删除 {s.deleted}",
+            f"未变化 {s.unchanged}",
+        )
+
+        # ADDED / MODIFIED / DELETED expanded by default; UNCHANGED collapsed & lazy
+        added_group = dlg.group_item("ADDED")
+        modified_group = dlg.group_item("MODIFIED")
+        deleted_group = dlg.group_item("DELETED")
+        unchanged_group = dlg.group_item("UNCHANGED")
+        assert added_group is not None and added_group.isExpanded()
+        assert modified_group is not None and modified_group.isExpanded()
+        assert deleted_group is not None and deleted_group.isExpanded()
+        assert unchanged_group is not None and not unchanged_group.isExpanded()
+        assert not dlg.is_unchanged_built
+
+        # Verify deletion reasons ("停止跟踪" and "工作区路径缺失")
+        deleted_leaves = dict(_collect_leaf_paths(deleted_group))
+        assert "工作区路径缺失" in deleted_leaves.values()
+        assert "停止跟踪" in deleted_leaves.values()
+
+        # Expanding UNCHANGED lazily builds the subtree
+        dlg.expand_unchanged_group()
+        qapp.processEvents()
+        assert dlg.is_unchanged_built
+        unchanged_leaves = _collect_leaf_paths(unchanged_group)
+        assert len(unchanged_leaves) == s.unchanged
+
+        # Confirm NO commit button exists in P6.2 scan dialog
+        button_texts = [btn.text() for btn in dlg.findChildren(QPushButton)]
+        assert "重新扫描" in button_texts
+        assert "关闭" in button_texts
+        assert not any("提交" in txt for txt in button_texts)
+
+        dlg.reject()
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_scan_zero_diff_banner_and_empty_manifest_progress(qapp: QApplication) -> None:
+    from cad_library.contracts import ChangePreview, ChangeSummary, TaskProgress
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-gripper")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-gripper"
+        )
+
+        dlg = workspace.open_scan_dialog()
+        assert dlg is not None
+        _pump_until(lambda: dlg.state == "result")
+        assert dlg.is_zero_diff_visible
+        assert dlg.summary_texts()[0:3] == ("新增 0", "修改 0", "删除 0")
+
+        # Also test 0/0 empty manifest progress does not divide by zero
+        service.scan_progress_steps = [
+            TaskProgress("正在枚举工作区文件", 0, None, "files"),
+            TaskProgress("正在计算文件哈希", 0, 0, "files"),
+        ]
+        service.custom_scan_files["repo-gripper"] = ()
+        dlg.trigger_rescan()
+        _pump_until(lambda: dlg.state == "result" and dlg.preview is not None)
+        assert dlg.is_zero_diff_visible
+        assert dlg.summary_texts() == ("新增 0", "修改 0", "删除 0", "未变化 0")
+        dlg.reject()
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_scan_offline_project_shows_root_unavailable_while_history_stays_browsable(
+    qapp: QApplication,
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-gearbox")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-gearbox"
+            and len(workspace.project_page.history_tree.commit_ids()) == 2
+        )
+        assert workspace.project_page.project is not None
+        assert workspace.project_page.project.workspace_status == "UNAVAILABLE"
+
+        dlg = workspace.open_scan_dialog()
+        assert dlg is not None
+        _pump_until(lambda: dlg.state == "error")
+        assert "不可用" in dlg.message_text or "离线" in dlg.message_text
+        # History remains browsable underneath
+        assert len(workspace.project_page.history_tree.commit_ids()) == 2
+        dlg.reject()
+    finally:
+        _shutdown_workspace(workspace)
+
+
+def test_scan_cancel_via_button_close_event_and_esc_plus_same_repo_mutex(
+    qapp: QApplication,
+) -> None:
+    from PyQt6.QtGui import QCloseEvent
+
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    started = threading.Event()
+    release = threading.Event()
+    service.scan_gates["repo-engine"] = (started, release)
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+
+        # 1. Cancel via top-right X (closeEvent) while busy
+        dlg = workspace.open_scan_dialog()
+        assert dlg is not None
+        assert started.wait(timeout=5.0)
+        qapp.processEvents()
+
+        # Same-repo mutex: config dialog cannot open while scan is active
+        assert workspace.controller.is_repo_busy("repo-engine")
+        assert workspace.open_file_types_dialog() is None
+
+        ev = QCloseEvent()
+        dlg.closeEvent(ev)
+        assert not ev.isAccepted()
+        assert dlg.state == "cancelling"
+        assert "正在请求取消" in dlg.progress_text
+        assert dlg.isVisible()
+
+        release.set()
+        _pump_until(lambda: dlg.state == "cancelled")
+        assert not workspace.controller.is_repo_busy("repo-engine")
+
+        # 2. Rescan and cancel via Esc (reject())
+        started.clear()
+        release.clear()
+        dlg.trigger_rescan()
+        assert started.wait(timeout=5.0)
+
+        dlg.reject()
+        assert dlg.state == "cancelling"
+        assert dlg.isVisible()
+        release.set()
+        _pump_until(lambda: dlg.state == "cancelled")
+
+        # 3. Once settled, close works normally
+        dlg.reject()
+        assert not dlg.isVisible()
+    finally:
+        release.set()
+        _shutdown_workspace(workspace)
+
+
+def test_config_update_invalidates_open_scan_dialog_results(
+    qapp: QApplication,
+) -> None:
+    from cad_library.ui.version_control import VersionControlWorkspace
+
+    service = MockVersionControlService()
+    workspace = VersionControlWorkspace(service)
+    try:
+        workspace.open_project("repo-engine")
+        _pump_until(
+            lambda: workspace.project_page.project is not None
+            and workspace.project_page.project.repo_id == "repo-engine"
+        )
+
+        scan_dlg = workspace.open_scan_dialog()
+        assert scan_dlg is not None
+        _pump_until(lambda: scan_dlg.state == "result")
+        assert scan_dlg.preview is not None
+
+        # Update file types -> open scan dialog results must be invalidated
+        cfg_dlg = workspace.open_file_types_dialog()
+        assert cfg_dlg is not None
+        _pump_until(lambda: cfg_dlg.state == "ready")
+        cfg_dlg.set_file_type_checked("stl", False)
+        cfg_dlg.trigger_save()
+
+        _pump_until(lambda: scan_dlg.state == "stale")
+        assert scan_dlg.preview is None
+        assert "已更新" in scan_dlg.message_text
+        scan_dlg.reject()
+    finally:
+        _shutdown_workspace(workspace)
