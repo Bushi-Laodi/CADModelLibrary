@@ -22,6 +22,8 @@ class ProjectVersionPage(QWidget):
     """P6 project detail and version history page with resizable split layout."""
 
     refresh_requested = pyqtSignal(str)  # repo_id
+    file_types_requested = pyqtSignal(str)  # repo_id
+    scan_requested = pyqtSignal(str)  # repo_id
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
 
@@ -29,6 +31,7 @@ class ProjectVersionPage(QWidget):
         super().__init__(parent)
         self._project: ProjectRecord | None = None
         self._repo_id: str | None = None
+        self._repo_busy: bool = False
 
         self._build_ui()
 
@@ -100,13 +103,15 @@ class ProjectVersionPage(QWidget):
         self._scan_btn = QPushButton("扫描变化", self)
         self._scan_btn.setObjectName("P6PrimaryButton")
         self._scan_btn.setEnabled(False)
-        self._scan_btn.setToolTip("工作区扫描与提交将在 P6.2 阶段接入")
+        self._scan_btn.setToolTip("扫描工程根目录与当前版本的差异")
+        self._scan_btn.clicked.connect(self._on_scan_clicked)
         actions_row.addWidget(self._scan_btn)
 
         self._types_btn = QPushButton("文件类型", self)
         self._types_btn.setObjectName("P6NavButton")
         self._types_btn.setEnabled(False)
-        self._types_btn.setToolTip("文件类型配置将在 P6.2 阶段接入")
+        self._types_btn.setToolTip("配置当前工程受管的 CAD 文件类型")
+        self._types_btn.clicked.connect(self._on_types_clicked)
         actions_row.addWidget(self._types_btn)
 
         self._rebind_btn = QPushButton("重新绑定", self)
@@ -179,6 +184,21 @@ class ProjectVersionPage(QWidget):
         if self._repo_id is not None:
             self.refresh_requested.emit(self._repo_id)
 
+    def _on_types_clicked(self) -> None:
+        if self._repo_id is not None and self._project is not None and not self._repo_busy:
+            self.file_types_requested.emit(self._repo_id)
+
+    def _on_scan_clicked(self) -> None:
+        if self._repo_id is not None and self._project is not None and not self._repo_busy:
+            self.scan_requested.emit(self._repo_id)
+
+    def set_repo_busy(self, busy: bool) -> None:
+        """Disable same-repo scan and file-type entry points while an operation runs."""
+        self._repo_busy = busy
+        can_act = self._project is not None and not busy
+        self._scan_btn.setEnabled(can_act)
+        self._types_btn.setEnabled(can_act)
+
     def _on_file_selected(
         self,
         _repo_id: str,
@@ -198,6 +218,9 @@ class ProjectVersionPage(QWidget):
         self._workspace_badge.hide()
         self._offline_banner.hide()
         self._error_row.hide()
+        self._repo_busy = False
+        self._scan_btn.setEnabled(False)
+        self._types_btn.setEnabled(False)
         self._preview_panel.clear()
         self._history_tree.show_loading()
 
@@ -224,10 +247,11 @@ class ProjectVersionPage(QWidget):
         self._workspace_badge.show()
 
         self._offline_banner.setVisible(not is_available)
+        self.set_repo_busy(self._repo_busy)
         if not is_available:
-            self._scan_btn.setToolTip("工程目录不可用，请恢复目录访问或重新绑定后再扫描")
+            self._scan_btn.setToolTip("工程目录当前标记为不可用，点击可重新验证根目录并尝试扫描")
         else:
-            self._scan_btn.setToolTip("工作区扫描与提交将在 P6.2 阶段接入")
+            self._scan_btn.setToolTip("扫描当前工程根目录与 HEAD 的文件变化")
 
     def show_project_error(self, message: str) -> None:
         self._error_label.setText(f"加载工程信息失败：{message}")

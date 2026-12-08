@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -20,12 +21,17 @@ from PyQt6.QtWidgets import (
 
 from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
 from cad_library.ui.version_control.controller import VersionControlController
+from cad_library.ui.version_control.dialogs import (
+    FileTypesDialog,
+    RegisterProjectDialog,
+    ScanChangesDialog,
+)
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
 
 logger = logging.getLogger(__name__)
 
-WorkspaceView = Literal["list", "project"]
+WorkspaceView = Literal["list", "project", "unavailable"]
 
 
 def _load_p6_stylesheet() -> str:
@@ -61,7 +67,11 @@ class VersionControlWorkspace(QWidget):
         self._controller = VersionControlController(service, parent=self)
         self._current_view: WorkspaceView = "list"
         self._initial_load_started: bool = False
+        self._unavailable_reason: str | None = None
         self._projects_count: int = 0
+        self._register_dialog: RegisterProjectDialog | None = None
+        self._file_types_dialog: FileTypesDialog | None = None
+        self._scan_dialog: ScanChangesDialog | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -100,8 +110,10 @@ class VersionControlWorkspace(QWidget):
         self._stack = QStackedWidget(self)
         self._project_list_page = ProjectListPage(self._stack)
         self._project_page = ProjectVersionPage(self._stack)
+        self._unavailable_page = self._build_unavailable_page(self._stack)
         self._stack.addWidget(self._project_list_page)
         self._stack.addWidget(self._project_page)
+        self._stack.addWidget(self._unavailable_page)
         layout.addWidget(self._stack, stretch=1)
 
         # Subtle bottom status footer
@@ -115,11 +127,43 @@ class VersionControlWorkspace(QWidget):
         footer_layout.addStretch(1)
         layout.addWidget(footer)
 
+    def _build_unavailable_page(self, parent: QWidget) -> QWidget:
+        page = QWidget(parent)
+        page.setObjectName("P6UnavailablePage")
+        vlayout = QVBoxLayout(page)
+        vlayout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vlayout.setContentsMargins(40, 40, 40, 40)
+        vlayout.setSpacing(12)
+
+        title = QLabel("工程版本管理服务当前不可用", page)
+        title.setObjectName("P6SectionTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vlayout.addWidget(title)
+
+        self._unavailable_reason_label = QLabel("", page)
+        self._unavailable_reason_label.setObjectName("P6ErrorText")
+        self._unavailable_reason_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._unavailable_reason_label.setWordWrap(True)
+        vlayout.addWidget(self._unavailable_reason_label)
+
+        hint = QLabel(
+            "模型库功能不受影响，可继续正常使用。请检查存储目录权限或版本库状态后重试。",
+            page,
+        )
+        hint.setObjectName("P6Subtitle")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setWordWrap(True)
+        vlayout.addWidget(hint)
+        return page
+
     def _connect_signals(self) -> None:
         self._project_list_page.project_selected.connect(self.open_project)
         self._project_list_page.refresh_requested.connect(self.refresh_projects)
+        self._project_list_page.new_project_requested.connect(self.open_register_dialog)
 
         self._project_page.refresh_requested.connect(self.open_project)
+        self._project_page.file_types_requested.connect(self.open_file_types_dialog)
+        self._project_page.scan_requested.connect(self.open_scan_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
 
@@ -137,6 +181,10 @@ class VersionControlWorkspace(QWidget):
         self._controller.commit_detail_loading.connect(self._on_commit_detail_loading)
         self._controller.commit_detail_loaded.connect(self._on_commit_detail_loaded)
         self._controller.commit_detail_failed.connect(self._on_commit_detail_failed)
+
+        self._controller.register_succeeded.connect(self._on_register_succeeded)
+        self._controller.file_types_updated.connect(self._on_file_types_updated)
+        self._controller.repo_busy_changed.connect(self._on_repo_busy_changed)
 
         self._controller.shutdown_finished.connect(self.shutdown_finished)
 
@@ -162,15 +210,58 @@ class VersionControlWorkspace(QWidget):
     def is_shutdown(self) -> bool:
         return self._controller.is_shutdown
 
+    @property
+    def is_unavailable(self) -> bool:
+        return self._unavailable_reason is not None
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self._unavailable_reason
+
+    def show_unavailable(self, reason: str) -> None:
+        """Enter explicit P6 degraded/unavailable mode without loading mock data."""
+        normalized = reason.strip() or "工程版本管理初始化失败。"
+        self._unavailable_reason = normalized
+        self._initial_load_started = True
+        self._current_view = "unavailable"
+        self._dismiss_scan_dialog()
+        if self._register_dialog is not None:
+            self._register_dialog.trigger_cancel()
+        if self._file_types_dialog is not None:
+            self._file_types_dialog.reject()
+        self._controller.leave_project()
+        self._back_btn.hide()
+        self._project_crumb.hide()
+        self._unavailable_reason_label.setText(normalized)
+        self._stack.setCurrentWidget(self._unavailable_page)
+        self._footer_label.setText("版本管理服务不可用（已降级，模型库不受影响）")
+
     def ensure_loaded(self) -> None:
+        if self.is_unavailable:
+            return
         if not self._initial_load_started:
             self._initial_load_started = True
             self.refresh_projects()
 
     def refresh_projects(self) -> None:
+        if self.is_unavailable:
+            return
         self._controller.load_projects()
 
+    def _dismiss_scan_dialog(self, *, keep_repo_id: str | None = None) -> None:
+        if self._scan_dialog is None:
+            return
+        if keep_repo_id is not None and self._scan_dialog.repo_id == keep_repo_id:
+            return
+        if self._scan_dialog.active_task_id is not None:
+            self._scan_dialog.trigger_cancel()
+        else:
+            self._scan_dialog.close()
+
     def show_project_list(self) -> None:
+        if self.is_unavailable:
+            return
+        self._dismiss_scan_dialog()
         self._current_view = "list"
         self._controller.leave_project()
         self._back_btn.hide()
@@ -179,6 +270,9 @@ class VersionControlWorkspace(QWidget):
         self._footer_label.setText(f"{self._projects_count} 个工程")
 
     def open_project(self, repo_id: str) -> None:
+        if self.is_unavailable:
+            return
+        self._dismiss_scan_dialog(keep_repo_id=repo_id)
         self._current_view = "project"
         self._back_btn.show()
         self._project_crumb.setText("› 正在加载...")
@@ -186,7 +280,108 @@ class VersionControlWorkspace(QWidget):
         self._stack.setCurrentWidget(self._project_page)
         self._controller.open_project(repo_id)
 
+    def open_register_dialog(
+        self,
+        *,
+        directory_picker: Callable[[QWidget, str], str] | None = None,
+    ) -> RegisterProjectDialog | None:
+        """Open the new project registration dialog."""
+        if self.is_unavailable:
+            return None
+        if self._register_dialog is not None and self._register_dialog.isVisible():
+            self._register_dialog.raise_()
+            self._register_dialog.activateWindow()
+            return self._register_dialog
+
+        dialog = RegisterProjectDialog(
+            self._controller,
+            directory_picker=directory_picker,
+            parent=self,
+        )
+        dialog.finished.connect(self._on_register_dialog_closed)
+        self._register_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_register_dialog_closed(self, _result: int) -> None:
+        self._register_dialog = None
+
+    def _on_register_succeeded(
+        self, _task_id: int, commit: CommitRecord, origin_still_active: bool
+    ) -> None:
+        self.refresh_projects()
+        if origin_still_active and not self._controller.is_closing:
+            self.open_project(commit.repo_id)
+        else:
+            self._footer_label.setText(f"工程注册完成（V{commit.version_number}），已刷新列表")
+
+    def open_file_types_dialog(self, _repo_id: str | None = None) -> FileTypesDialog | None:
+        """Open the file type configuration dialog for the active project."""
+        if self.is_unavailable:
+            return None
+        project = self._project_page.project
+        if project is None or self._controller.is_repo_busy(project.repo_id):
+            return None
+        if self._file_types_dialog is not None and self._file_types_dialog.isVisible():
+            self._file_types_dialog.raise_()
+            self._file_types_dialog.activateWindow()
+            return self._file_types_dialog
+
+        dialog = FileTypesDialog(self._controller, project, parent=self)
+        dialog.finished.connect(self._on_file_types_dialog_closed)
+        self._file_types_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_file_types_dialog_closed(self, _result: int) -> None:
+        self._file_types_dialog = None
+
+    def _on_file_types_updated(
+        self, repo_id: str, project: ProjectRecord, _config_gen: int
+    ) -> None:
+        if self._scan_dialog is not None and self._scan_dialog.repo_id == repo_id:
+            self._scan_dialog.invalidate_results(
+                "文件类型配置已更新，旧扫描结果已清除，请重新扫描。"
+            )
+        if self._controller.active_repo_id == repo_id:
+            self._project_page.set_project(project)
+            self._footer_label.setText(
+                f"{project.name} · 文件类型配置已更新，旧扫描结果已清除"
+            )
+        self.refresh_projects()
+
+    def open_scan_dialog(self, _repo_id: str | None = None) -> ScanChangesDialog | None:
+        """Open the workspace scan dialog for the active project."""
+        if self.is_unavailable:
+            return None
+        project = self._project_page.project
+        if project is None or self._controller.is_repo_busy(project.repo_id):
+            return None
+        if self._scan_dialog is not None and self._scan_dialog.isVisible():
+            self._scan_dialog.raise_()
+            self._scan_dialog.activateWindow()
+            return self._scan_dialog
+
+        dialog = ScanChangesDialog(
+            self._controller, project.repo_id, project.name, parent=self
+        )
+        dialog.finished.connect(self._on_scan_dialog_closed)
+        self._scan_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_scan_dialog_closed(self, _result: int) -> None:
+        self._scan_dialog = None
+
+    def _on_repo_busy_changed(self, repo_id: str, is_busy: bool) -> None:
+        if self._controller.active_repo_id == repo_id:
+            self._project_page.set_repo_busy(is_busy)
+
     def begin_shutdown(self) -> None:
+        if self._register_dialog is not None:
+            self._register_dialog.trigger_cancel()
+        if self._scan_dialog is not None:
+            self._scan_dialog.trigger_cancel()
         self._controller.begin_shutdown()
 
     def showEvent(self, event: QShowEvent) -> None:
