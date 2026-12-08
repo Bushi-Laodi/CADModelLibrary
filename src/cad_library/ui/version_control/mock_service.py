@@ -3,6 +3,9 @@
 Strictly conforms to the frozen P6 public contract in ``cad_library.contracts``
 and ``cad_library.exceptions``. Never reads or writes P5/P6 SQLite databases or
 real user project directories.
+
+NOTE: All data returned by ``MockVersionControlService`` is in-memory mock data
+for isolated frontend development and unit testing, NOT real backend persistence.
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cad_library.contracts import (
@@ -26,6 +29,7 @@ from cad_library.contracts import (
     RemovalReason,
     SnapshotFile,
     TaskContext,
+    TaskProgress,
     VerifyReport,
 )
 from cad_library.exceptions import VersionControlError
@@ -45,6 +49,8 @@ _DEFAULT_FILE_TYPES: tuple[FileType, ...] = (
     ),
 )
 
+_VALID_FILE_TYPE_IDS: frozenset[str] = frozenset(ft.id for ft in _DEFAULT_FILE_TYPES)
+
 
 def _mock_sha256(seed: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()
@@ -58,25 +64,36 @@ def _snapshot_file(relative_path: str, version_tag: str, size_bytes: int) -> Sna
     )
 
 
+def _normalize_root_key(root_path: Path) -> str:
+    return str(root_path).replace("\\", "/").rstrip("/").casefold()
+
+
+def _validate_file_type_ids(file_type_ids: Sequence[str]) -> tuple[str, ...]:
+    if not isinstance(file_type_ids, (list, tuple)) or len(file_type_ids) == 0:
+        raise VersionControlError("INVALID_ARGUMENT", "请至少选择一种受管文件类型。")
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw_id in file_type_ids:
+        if raw_id not in _VALID_FILE_TYPE_IDS:
+            raise VersionControlError("INVALID_ARGUMENT", f"未知的文件类型：{raw_id}")
+        if raw_id in seen:
+            raise VersionControlError("INVALID_ARGUMENT", f"文件类型重复：{raw_id}")
+        seen.add(raw_id)
+        normalized.append(raw_id)
+    return tuple(normalized)
+
+
 @dataclass
 class _MockRepoData:
     project: ProjectRecord
     commits: list[CommitRecord]  # Descending by version_number (latest first)
     details: dict[str, CommitDetail]
     snapshots: dict[str, tuple[SnapshotFile, ...]]
+    config_revision: int = 1
 
 
 def _build_default_repos() -> dict[str, _MockRepoData]:
-    """Construct realistic mock repositories covering P6.1 acceptance scenarios.
-
-    Includes:
-    1. ``repo-engine`` (AVAILABLE): 3 versions (V1 init, V2 add STL + modify STEP,
-       V3 delete STL) with multi-directory paths.
-    2. ``repo-gripper`` (AVAILABLE): 2 versions starting with an empty V1 commit
-       so empty-commit rendering can be verified alongside normal commits.
-    3. ``repo-gearbox`` (UNAVAILABLE): offline workspace whose 2-version history
-       remains fully browsable.
-    """
+    """Construct realistic mock repositories covering P6.1/P6.2 acceptance scenarios."""
     # --- 1. Engine Assembly (AVAILABLE, 3 versions) ---
     eng_asm_v1 = _snapshot_file("Assembly/Engine.step", "eng-v1", 2_450_120)
     eng_piston_v1 = _snapshot_file("Parts/Piston.step", "eng-v1", 842_300)
@@ -348,25 +365,165 @@ def _build_default_repos() -> dict[str, _MockRepoData]:
     }
 
 
-class MockVersionControlService:
-    """Thread-safe in-memory VersionControlPort for P6.1 UI development and testing.
+def _build_default_scan_files(repo: _MockRepoData) -> tuple[FileChange, ...]:
+    """Build deterministic mock scan changes sorted by POSIX ``relative_path``."""
+    head_files = repo.snapshots.get(repo.project.head_commit_id, ())
+    enabled_exts: set[str] = set()
+    for ft in _DEFAULT_FILE_TYPES:
+        if ft.id in repo.project.file_type_ids:
+            enabled_exts.update(ext.lower() for ext in ft.extensions)
 
-    Provides optional synchronization/failure hooks (``list_projects_error``,
-    ``fail_detail_once``, ``history_gates``, ``detail_gates``) so automated UI
-    tests can deterministically verify loading states, retries, and stale
-    response suppression without sleeping.
+    if repo.project.repo_id == "repo-engine":
+        added_valve = _snapshot_file("Parts/Valve.step", "eng-scan", 415_200)
+        piston_old = next(
+            (f for f in head_files if f.relative_path == "Parts/Piston.step"),
+            _snapshot_file("Parts/Piston.step", "eng-v2", 918_640),
+        )
+        piston_new = _snapshot_file("Parts/Piston.step", "eng-scan", 940_120)
+        asm_same = next(
+            (f for f in head_files if f.relative_path == "Assembly/Engine.step"),
+            _snapshot_file("Assembly/Engine.step", "eng-v1", 2_450_120),
+        )
+        missing_bolt = _snapshot_file("Parts/Bolt.step", "eng-v2", 68_400)
+        disabled_mesh = _snapshot_file("Mesh/Preview.stl", "eng-v2", 210_000)
+
+        changes: list[FileChange] = []
+        if ".step" in enabled_exts:
+            changes.append(
+                FileChange(
+                    relative_path=added_valve.relative_path,
+                    status="ADDED",
+                    before=None,
+                    after=added_valve,
+                    removal_reason=None,
+                )
+            )
+            changes.append(
+                FileChange(
+                    relative_path=piston_new.relative_path,
+                    status="MODIFIED",
+                    before=piston_old,
+                    after=piston_new,
+                    removal_reason=None,
+                )
+            )
+            changes.append(
+                FileChange(
+                    relative_path=missing_bolt.relative_path,
+                    status="DELETED",
+                    before=missing_bolt,
+                    after=None,
+                    removal_reason="MISSING_FROM_WORKSPACE",
+                )
+            )
+            changes.append(
+                FileChange(
+                    relative_path=asm_same.relative_path,
+                    status="UNCHANGED",
+                    before=asm_same,
+                    after=asm_same,
+                    removal_reason=None,
+                )
+            )
+        else:
+            for snap in (piston_old, asm_same):
+                changes.append(
+                    FileChange(
+                        relative_path=snap.relative_path,
+                        status="DELETED",
+                        before=snap,
+                        after=None,
+                        removal_reason="TRACKING_DISABLED",
+                    )
+                )
+
+        changes.append(
+            FileChange(
+                relative_path=disabled_mesh.relative_path,
+                status="DELETED",
+                before=disabled_mesh,
+                after=None,
+                removal_reason="TRACKING_DISABLED",
+            )
+        )
+        changes.sort(key=lambda fc: fc.relative_path)
+        return tuple(changes)
+
+    result: list[FileChange] = []
+    for snap in head_files:
+        suffix = Path(snap.relative_path).suffix.lower()
+        if suffix not in enabled_exts:
+            result.append(
+                FileChange(
+                    relative_path=snap.relative_path,
+                    status="DELETED",
+                    before=snap,
+                    after=None,
+                    removal_reason="TRACKING_DISABLED",
+                )
+            )
+        else:
+            result.append(
+                FileChange(
+                    relative_path=snap.relative_path,
+                    status="UNCHANGED",
+                    before=snap,
+                    after=snap,
+                    removal_reason=None,
+                )
+            )
+    result.sort(key=lambda fc: fc.relative_path)
+    return tuple(result)
+
+
+def _summarize_changes(files: Sequence[FileChange]) -> ChangeSummary:
+    added = sum(1 for f in files if f.status == "ADDED")
+    modified = sum(1 for f in files if f.status == "MODIFIED")
+    deleted = sum(1 for f in files if f.status == "DELETED")
+    unchanged = sum(1 for f in files if f.status == "UNCHANGED")
+    return ChangeSummary(
+        added=added, modified=modified, deleted=deleted, unchanged=unchanged
+    )
+
+
+class MockVersionControlService:
+    """Thread-safe in-memory VersionControlPort for P6.1/P6.2 UI development and testing.
+
+    Provides deterministic synchronization, progress, cancellation, and failure
+    hooks so automated UI tests never rely on real user directories or sleeping.
     """
 
     def __init__(self, *, empty: bool = False) -> None:
         self._lock = threading.Lock()
         self._repos: dict[str, _MockRepoData] = {} if empty else _build_default_repos()
+        self._repo_seq: int = len(self._repos)
+        self._token_seq: int = 0
+        self._scanning_repos: set[str] = set()
 
         # Deterministic test hooks (never used in production UI flows)
         self.list_projects_error: VersionControlError | None = None
+        self.list_file_types_error: VersionControlError | None = None
         self.fail_detail_once: dict[tuple[str, str], VersionControlError] = {}
         self.history_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.project_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.detail_gates: dict[tuple[str, str], tuple[threading.Event, threading.Event]] = {}
+
+        # P6.2 deterministic hooks
+        self.register_error: VersionControlError | None = None
+        self.register_gate: tuple[threading.Event, threading.Event] | None = None
+        self.register_publish_gate: tuple[threading.Event, threading.Event] | None = None
+        self.register_progress_steps: list[TaskProgress] | None = None
+        self.register_files_by_root: dict[str, tuple[SnapshotFile, ...]] = {}
+
+        self.update_file_types_error: VersionControlError | None = None
+        self.update_file_types_gate: tuple[threading.Event, threading.Event] | None = None
+        self.update_file_types_calls: list[tuple[str, tuple[str, ...]]] = []
+
+        self.scan_error: VersionControlError | None = None
+        self.scan_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.scan_progress_steps: list[TaskProgress] | None = None
+        self.custom_scan_files: dict[str, tuple[FileChange, ...]] = {}
+        self.scan_calls: list[str] = []
 
     def set_removal_reason(
         self, repo_id: str, commit_id: str, relative_path: str, reason: RemovalReason
@@ -409,6 +566,9 @@ class MockVersionControlService:
             return repo.project
 
     def list_file_types(self) -> tuple[FileType, ...]:
+        with self._lock:
+            if self.list_file_types_error is not None:
+                raise self.list_file_types_error
         return _DEFAULT_FILE_TYPES
 
     def get_history(self, repo_id: str) -> list[CommitRecord]:
@@ -456,23 +616,230 @@ class MockVersionControlService:
                 )
             return files
 
-    # ---------------------------------------- Deferred P6.2/P6.3/P6.4 operations
+    # ------------------------------------------------- P6.2 operations (Mock)
 
     def register_project(
-        self, name: str, root_path: Path, file_type_ids: Sequence[str], task: TaskContext,
+        self,
+        name: str,
+        root_path: Path,
+        file_type_ids: Sequence[str],
+        task: TaskContext,
     ) -> CommitRecord:
-        raise VersionControlError("REPOSITORY_ERROR", "新建工程功能将在 P6.2 阶段接入。")
+        clean_name = name.strip()
+        if not clean_name:
+            raise VersionControlError("INVALID_ARGUMENT", "工程名称不能为空。")
+        if not isinstance(root_path, Path) or not root_path.is_absolute():
+            raise VersionControlError("INVALID_ARGUMENT", "工程根目录必须是有效的绝对路径。")
+        validated_types = _validate_file_type_ids(file_type_ids)
 
-    def update_file_types(self, repo_id: str, file_type_ids: Sequence[str]) -> ProjectRecord:
-        raise VersionControlError("REPOSITORY_ERROR", "文件类型配置将在 P6.2 阶段接入。")
+        if self.register_error is not None:
+            raise self.register_error
+
+        norm_key = _normalize_root_key(root_path)
+        with self._lock:
+            for existing in self._repos.values():
+                if _normalize_root_key(existing.project.root_path) == norm_key:
+                    raise VersionControlError(
+                        "ROOT_ALREADY_BOUND",
+                        "该工程目录已绑定到其他工程，请重新选择目录。",
+                    )
+
+        steps = self.register_progress_steps
+        if steps is None:
+            steps = [
+                TaskProgress(phase="正在扫描工程目录", completed=0, total=None, unit="files"),
+                TaskProgress(phase="正在计算文件哈希", completed=1, total=1, unit="files"),
+            ]
+
+        for step in steps:
+            if task.is_cancelled():
+                raise VersionControlError("CANCELLED", "工程注册已取消。")
+            task.report_progress(step)
+
+        if self.register_gate is not None:
+            started, release = self.register_gate
+            started.set()
+            release.wait(timeout=5.0)
+
+        # Final cancellation cutoff point before entering publish phase (§4.1).
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "工程注册已取消。")
+
+        task.report_progress(
+            TaskProgress(phase="正在发布初始版本 V1", completed=0, total=None, unit="files")
+        )
+        if self.register_publish_gate is not None:
+            pub_started, pub_release = self.register_publish_gate
+            pub_started.set()
+            pub_release.wait(timeout=5.0)
+
+        with self._lock:
+            for existing in self._repos.values():
+                if _normalize_root_key(existing.project.root_path) == norm_key:
+                    raise VersionControlError(
+                        "ROOT_ALREADY_BOUND",
+                        "该工程目录已绑定到其他工程，请重新选择目录。",
+                    )
+            self._repo_seq += 1
+            repo_id = f"repo-mock-{self._repo_seq}"
+            commit_id = f"{repo_id}-c1"
+            timestamp = f"2026-12-08T10:00:{self._repo_seq % 60:02d}Z"
+
+            snap_files = tuple(
+                sorted(
+                    self.register_files_by_root.get(norm_key, ()),
+                    key=lambda sf: sf.relative_path,
+                )
+            )
+            file_changes = tuple(
+                FileChange(
+                    relative_path=sf.relative_path,
+                    status="ADDED",
+                    before=None,
+                    after=sf,
+                    removal_reason=None,
+                )
+                for sf in snap_files
+            )
+            commit = CommitRecord(
+                repo_id=repo_id,
+                commit_id=commit_id,
+                parent_commit_id=None,
+                version_number=1,
+                message="初始化工程",
+                created_at=timestamp,
+                file_count=len(snap_files),
+                changes=ChangeSummary(
+                    added=len(snap_files), modified=0, deleted=0, unchanged=0
+                ),
+            )
+            project = ProjectRecord(
+                repo_id=repo_id,
+                name=clean_name,
+                root_path=root_path,
+                workspace_status="AVAILABLE",
+                file_type_ids=validated_types,
+                head_commit_id=commit_id,
+                version_number=1,
+                file_count=len(snap_files),
+                created_at=timestamp,
+                last_commit_at=timestamp,
+            )
+            self._repos[repo_id] = _MockRepoData(
+                project=project,
+                commits=[commit],
+                details={commit_id: CommitDetail(commit=commit, file_changes=file_changes)},
+                snapshots={commit_id: snap_files},
+            )
+            return commit
+
+    def update_file_types(
+        self, repo_id: str, file_type_ids: Sequence[str]
+    ) -> ProjectRecord:
+        validated_types = _validate_file_type_ids(file_type_ids)
+        if self.update_file_types_gate is not None:
+            started, release = self.update_file_types_gate
+            started.set()
+            release.wait(timeout=5.0)
+        if self.update_file_types_error is not None:
+            raise self.update_file_types_error
+
+        with self._lock:
+            self.update_file_types_calls.append((repo_id, validated_types))
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            # Order-only differences count as no-op (§3).
+            if frozenset(validated_types) == frozenset(repo.project.file_type_ids):
+                return repo.project
+            updated_project = replace(repo.project, file_type_ids=validated_types)
+            repo.project = updated_project
+            repo.config_revision += 1
+            return updated_project
 
     def scan_changes(self, repo_id: str, task: TaskContext) -> ChangePreview:
-        raise VersionControlError("REPOSITORY_ERROR", "扫描工作区变化将在 P6.2 阶段接入。")
+        with self._lock:
+            self.scan_calls.append(repo_id)
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            if repo_id in self._scanning_repos:
+                raise VersionControlError(
+                    "REPOSITORY_BUSY", "该工程正在执行扫描任务，请稍后重试。"
+                )
+            self._scanning_repos.add(repo_id)
+            project = repo.project
+            start_config_rev = repo.config_revision
+            start_head = repo.project.head_commit_id
+
+        try:
+            if self.scan_error is not None:
+                raise self.scan_error
+
+            if project.workspace_status != "AVAILABLE":
+                raise VersionControlError(
+                    "ROOT_UNAVAILABLE", "工程目录不可用，请检查目录访问权限或重新绑定。"
+                )
+
+            steps = self.scan_progress_steps
+            if steps is None:
+                steps = [
+                    TaskProgress(phase="正在枚举工作区文件", completed=0, total=None, unit="files"),
+                    TaskProgress(phase="正在计算文件哈希", completed=2, total=4, unit="files"),
+                    TaskProgress(phase="正在比对当前版本差异", completed=4, total=4, unit="files"),
+                ]
+
+            for step in steps:
+                if task.is_cancelled():
+                    raise VersionControlError("CANCELLED", "扫描已取消。")
+                task.report_progress(step)
+
+            gate = self.scan_gates.get(repo_id)
+            if gate is not None:
+                started, release = gate
+                started.set()
+                release.wait(timeout=5.0)
+
+            with self._lock:
+                if task.is_cancelled():
+                    raise VersionControlError("CANCELLED", "扫描已取消。")
+                repo = self._repos.get(repo_id)
+                if repo is None:
+                    raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+                if (
+                    repo.config_revision != start_config_rev
+                    or repo.project.head_commit_id != start_head
+                ):
+                    raise VersionControlError(
+                        "SCAN_INCOMPLETE", "扫描期间工程配置或版本发生变化，请重新扫描。"
+                    )
+                self._token_seq += 1
+                token = f"mock-scan-token-{repo_id}-{repo.config_revision}-{self._token_seq}"
+                custom = self.custom_scan_files.get(repo_id)
+                if custom is not None:
+                    files = tuple(sorted(custom, key=lambda fc: fc.relative_path))
+                else:
+                    files = _build_default_scan_files(repo)
+                summary = _summarize_changes(files)
+                return ChangePreview(
+                    repo_id=repo_id,
+                    base_commit_id=repo.project.head_commit_id,
+                    root_path=repo.project.root_path,
+                    kind="commit",
+                    token=token,
+                    summary=summary,
+                    files=files,
+                )
+        finally:
+            with self._lock:
+                self._scanning_repos.discard(repo_id)
+
+    # ---------------------------------------- Deferred P6.3/P6.4 operations
 
     def commit(
         self, repo_id: str, preview_token: str, message: str, task: TaskContext,
     ) -> CommitRecord:
-        raise VersionControlError("REPOSITORY_ERROR", "工程版本提交将在 P6.2 阶段接入。")
+        raise VersionControlError("REPOSITORY_ERROR", "工程版本提交将在后续阶段接入。")
 
     def preview_rebind(
         self, repo_id: str, new_root_path: Path, task: TaskContext,
