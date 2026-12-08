@@ -254,6 +254,12 @@ class MainWindow(QMainWindow):
             self._module_stack.setCurrentWidget(self._vc_workspace)
             self._vc_workspace.ensure_loaded()
 
+    def set_version_control_unavailable(self, reason: str) -> None:
+        """Degrade P6 version control to an explicit unavailable state without mock fallback."""
+        if self._is_closing or self._shutdown_completed:
+            return
+        self._vc_workspace.show_unavailable(reason)
+
     def show_module(self, module: Literal["library", "version_control"]) -> None:
         """Switch between P5 model library and P6 project version control."""
         if self._is_closing or self._shutdown_completed:

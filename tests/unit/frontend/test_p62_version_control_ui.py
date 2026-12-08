@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PyQt6.QtCore import QEventLoop, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QEventLoop, QObject, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QWidget
 
 from cad_library.contracts import TaskProgress
 from cad_library.ui.version_control import (
@@ -746,3 +746,151 @@ def test_config_update_invalidates_open_scan_dialog_results(
         scan_dlg.reject()
     finally:
         _shutdown_workspace(workspace)
+
+
+# ==============================================================================
+# Stage 5: P6 Degrade Mode & MainWindow Shutdown Lifecycle
+# ==============================================================================
+
+
+class _StubModelService:
+    """Minimal ModelServicePort stub for MainWindow P5/P6 isolation tests."""
+
+    def list_categories(self) -> list[Any]:
+        return []
+
+    def search_models(self, _query: Any) -> list[Any]:
+        return []
+
+    def list_models(self, _category_id: int | None = None) -> list[Any]:
+        return []
+
+
+class _StubPreview(QWidget):
+    load_finished = pyqtSignal(str)
+    load_failed = pyqtSignal(str)
+    status_changed = pyqtSignal(str)
+    shutdown_finished = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state: str = "empty"
+
+    def clear(self) -> None:
+        pass
+
+    def load_file_async(self, _path: Path) -> int:
+        return 1
+
+    def reset_camera(self) -> None:
+        pass
+
+    def begin_shutdown(self) -> None:
+        self.state = "shutdown"
+        QTimer.singleShot(0, self.shutdown_finished.emit)
+
+
+class _StubThumbnailWorkflow(QObject):
+    finished = pyqtSignal(int, object)
+    failed = pyqtSignal(int, str)
+    cancelled = pyqtSignal(int)
+    shutdown_finished = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.is_shutdown: bool = False
+
+    def begin_shutdown(self) -> None:
+        self.is_shutdown = True
+        QTimer.singleShot(0, self.shutdown_finished.emit)
+
+
+def test_p6_degrade_mode_blocks_mock_fallback_and_keeps_p5_library_working(
+    qapp: QApplication,
+) -> None:
+    from cad_library.ui.main_window import MainWindow
+
+    win = MainWindow(_StubModelService(), _StubPreview(), _StubThumbnailWorkflow())  # type: ignore[arg-type]
+    shutdown_count = 0
+
+    def _on_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    win.shutdown_finished.connect(_on_shutdown)
+    try:
+        win.set_version_control_unavailable("SQLite 版本库初始化失败：存储目录不可写")
+        win.show_module("version_control")
+        qapp.processEvents()
+
+        ws = win.version_control_workspace
+        assert ws.is_unavailable
+        assert ws.current_view == "unavailable"
+        assert ws.unavailable_reason is not None
+        assert "SQLite" in ws.unavailable_reason
+        # Must NOT silently load MockVersionControlService projects
+        assert ws.project_list_page.projects == []
+        assert ws.open_register_dialog() is None
+        assert ws.open_file_types_dialog() is None
+        assert ws.open_scan_dialog() is None
+
+        # Switching back to P5 model library remains fully functional
+        win.show_module("library")
+        qapp.processEvents()
+        assert win.active_module == "library"
+    finally:
+        win.begin_shutdown()
+        _pump_until(lambda: shutdown_count == 1)
+        assert win.is_shutdown
+        win.deleteLater()
+
+
+def test_main_window_shutdown_drains_inflight_scan_task(
+    qapp: QApplication,
+) -> None:
+    from cad_library.ui.main_window import MainWindow
+
+    service = MockVersionControlService()
+    started = threading.Event()
+    release = threading.Event()
+    service.scan_gates["repo-engine"] = (started, release)
+
+    win = MainWindow(_StubModelService(), _StubPreview(), _StubThumbnailWorkflow())  # type: ignore[arg-type]
+    shutdown_count = 0
+
+    def _on_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    win.shutdown_finished.connect(_on_shutdown)
+    try:
+        win.set_version_control_service(service)
+        win.show_module("version_control")
+        ws = win.version_control_workspace
+        ws.open_project("repo-engine")
+        _pump_until(
+            lambda: ws.project_page.project is not None
+            and ws.project_page.project.repo_id == "repo-engine"
+        )
+
+        scan_dlg = ws.open_scan_dialog()
+        assert scan_dlg is not None
+        assert started.wait(timeout=5.0)
+
+        # Trigger window shutdown while scan worker is blocked in flight
+        win.begin_shutdown()
+        qapp.processEvents()
+        assert shutdown_count == 0
+        assert not win.is_shutdown
+
+        # Release worker gate -> worker observes cancellation and drains cleanly
+        release.set()
+        _pump_until(lambda: shutdown_count == 1)
+        assert win.is_shutdown
+        assert ws.is_shutdown
+    finally:
+        release.set()
+        if not win.is_shutdown:
+            win.begin_shutdown()
+            _pump_until(lambda: win.is_shutdown)
+        win.deleteLater()
