@@ -581,11 +581,12 @@ def test_scan_four_groups_lazy_unchanged_removal_reasons_and_no_commit_button(
         unchanged_leaves = _collect_leaf_paths(unchanged_group)
         assert len(unchanged_leaves) == s.unchanged
 
-        # Confirm NO commit button exists in P6.2 scan dialog
+        # Confirm P6.3 commit button is present and disabled until message is provided
         button_texts = [btn.text() for btn in dlg.findChildren(QPushButton)]
         assert "重新扫描" in button_texts
+        assert "提交版本" in button_texts
         assert "关闭" in button_texts
-        assert not any("提交" in txt for txt in button_texts)
+        assert not dlg.is_commit_enabled
 
         dlg.reject()
     finally:

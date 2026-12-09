@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -23,6 +24,7 @@ from PyQt6.QtWidgets import (
 from cad_library.contracts import (
     ChangePreview,
     ChangeStatus,
+    CommitRecord,
     FileChange,
     RemovalReason,
     TaskProgress,
@@ -33,7 +35,9 @@ from cad_library.ui.version_control.controller import (
     map_progress_to_bar,
 )
 
-ScanDialogState = Literal["scanning", "cancelling", "result", "error", "cancelled", "stale"]
+ScanDialogState = Literal[
+    "scanning", "committing", "cancelling", "result", "error", "cancelled", "stale"
+]
 
 _REMOVAL_REASON_LABELS: dict[RemovalReason, str] = {
     "TRACKING_DISABLED": "停止跟踪",
@@ -86,13 +90,14 @@ def _insert_posix_tree(
 
 
 class ScanChangesDialog(QDialog):
-    """P6.2 workspace scan progress and difference preview dialog.
+    """P6.3 workspace scan progress, 4-group diff display, and version commit dialog.
 
     - Displays live throttled progress with safe ``0..1000`` / indeterminate mapping.
     - Unifies Cancel button, top-right ``X``, and ``Esc`` onto cooperative cancel.
     - Displays 4 summary counters and 4 grouped trees (ADDED/MODIFIED/DELETED
       expanded by default; UNCHANGED collapsed by default and built lazily on expand).
-    - Provides ONLY ``重新扫描`` and ``关闭`` in P6.2 (no V2 commit button).
+    - Provides single-line commit message input and ``提交版本`` when valid changes
+      are present, preserving the message across ``STALE_PREVIEW`` manual rescans.
     """
 
     def __init__(
@@ -104,15 +109,19 @@ class ScanChangesDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"扫描工作区变化 · {project_name}")
-        self.setMinimumSize(680, 480)
+        self.setMinimumSize(680, 520)
 
         self._controller = controller
         self._repo_id = repo_id
         self._project_name = project_name
         self._state: ScanDialogState = "scanning"
         self._active_task_id: int | None = None
+        self._active_task_kind: Literal["scan", "commit"] | None = None
         self._cancelling: bool = False
+        self._close_after_settle: bool = False
         self._preview: ChangePreview | None = None
+        self._preserved_message: str = ""
+        self._last_commit: CommitRecord | None = None
 
         self._group_items: dict[ChangeStatus, QTreeWidgetItem] = {}
         self._unchanged_files: list[FileChange] = []
@@ -186,6 +195,40 @@ class ScanChangesDialog(QDialog):
         self._tree.itemExpanded.connect(self._on_item_expanded)
         res_layout.addWidget(self._tree, stretch=1)
 
+        # Commit section (single message input + save reminder + inline feedback)
+        commit_box = QFrame(result_page)
+        commit_box.setObjectName("P6SummaryBar")
+        commit_layout = QVBoxLayout(commit_box)
+        commit_layout.setContentsMargins(10, 8, 10, 8)
+        commit_layout.setSpacing(6)
+
+        hint_lbl = QLabel(
+            "提交前请先在 CAD 软件中保存工程文件；提交将确认以上整工程变化。",
+            commit_box,
+        )
+        hint_lbl.setObjectName("P6CardMeta")
+        hint_lbl.setWordWrap(True)
+        commit_layout.addWidget(hint_lbl)
+
+        msg_row = QHBoxLayout()
+        msg_row.setSpacing(8)
+        msg_lbl = QLabel("提交备注：", commit_box)
+        msg_row.addWidget(msg_lbl)
+
+        self._message_edit = QLineEdit(commit_box)
+        self._message_edit.setPlaceholderText("说明本次工程修改（必填）")
+        self._message_edit.textChanged.connect(self._on_message_changed)
+        msg_row.addWidget(self._message_edit, stretch=1)
+        commit_layout.addLayout(msg_row)
+
+        self._commit_feedback_label = QLabel("", commit_box)
+        self._commit_feedback_label.setObjectName("P6ErrorText")
+        self._commit_feedback_label.setWordWrap(True)
+        self._commit_feedback_label.hide()
+        commit_layout.addWidget(self._commit_feedback_label)
+
+        res_layout.addWidget(commit_box)
+
         self._stack.addWidget(result_page)
 
         # Page 2: Error / Cancelled / Stale feedback
@@ -202,15 +245,22 @@ class ScanChangesDialog(QDialog):
 
         layout.addWidget(self._stack, stretch=1)
 
-        # Footer buttons: only Cancel (while scanning) or Rescan + Close (when settled)
+        # Footer buttons: Cancel (while running) or Rescan + Commit + Close (when settled)
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
 
         self._rescan_btn = QPushButton("重新扫描", self)
-        self._rescan_btn.setObjectName("P6PrimaryButton")
+        self._rescan_btn.setObjectName("P6NavButton")
         self._rescan_btn.clicked.connect(self.start_scan)
         self._rescan_btn.hide()
         btn_row.addWidget(self._rescan_btn)
+
+        self._commit_btn = QPushButton("提交版本", self)
+        self._commit_btn.setObjectName("P6PrimaryButton")
+        self._commit_btn.setEnabled(False)
+        self._commit_btn.clicked.connect(self.start_commit)
+        self._commit_btn.hide()
+        btn_row.addWidget(self._commit_btn)
 
         self._cancel_or_close_btn = QPushButton("取消扫描", self)
         self._cancel_or_close_btn.clicked.connect(self._handle_cancel_or_close)
@@ -223,6 +273,12 @@ class ScanChangesDialog(QDialog):
         self._controller.scan_succeeded.connect(self._on_scan_succeeded)
         self._controller.scan_failed.connect(self._on_scan_failed)
         self._controller.scan_cancelled.connect(self._on_scan_cancelled)
+        self._controller.scan_settled.connect(self._on_scan_settled)
+        self._controller.commit_progress.connect(self._on_commit_progress)
+        self._controller.commit_succeeded.connect(self._on_commit_succeeded)
+        self._controller.commit_failed.connect(self._on_commit_failed)
+        self._controller.commit_cancelled.connect(self._on_commit_cancelled)
+        self._controller.repo_busy_changed.connect(self._on_repo_busy_changed)
 
     def _disconnect_controller(self) -> None:
         for sig, slot in (
@@ -230,6 +286,12 @@ class ScanChangesDialog(QDialog):
             (self._controller.scan_succeeded, self._on_scan_succeeded),
             (self._controller.scan_failed, self._on_scan_failed),
             (self._controller.scan_cancelled, self._on_scan_cancelled),
+            (self._controller.scan_settled, self._on_scan_settled),
+            (self._controller.commit_progress, self._on_commit_progress),
+            (self._controller.commit_succeeded, self._on_commit_succeeded),
+            (self._controller.commit_failed, self._on_commit_failed),
+            (self._controller.commit_cancelled, self._on_commit_cancelled),
+            (self._controller.repo_busy_changed, self._on_repo_busy_changed),
         ):
             try:
                 sig.disconnect(slot)
@@ -278,6 +340,32 @@ class ScanChangesDialog(QDialog):
     def tree(self) -> QTreeWidget:
         return self._tree
 
+    @property
+    def commit_message(self) -> str:
+        return self._message_edit.text()
+
+    @property
+    def preserved_message(self) -> str:
+        return self._preserved_message
+
+    @property
+    def commit_feedback_text(self) -> str:
+        return self._commit_feedback_label.text()
+
+    @property
+    def is_commit_enabled(self) -> bool:
+        return self._commit_btn.isEnabled()
+
+    @property
+    def last_commit(self) -> CommitRecord | None:
+        return self._last_commit
+
+    def set_commit_message(self, text: str) -> None:
+        self._message_edit.setText(text)
+
+    def trigger_commit(self) -> None:
+        self.start_commit()
+
     def summary_texts(self) -> tuple[str, str, str, str]:
         return (
             self._added_label.text(),
@@ -297,16 +385,29 @@ class ScanChangesDialog(QDialog):
     def trigger_cancel(self) -> None:
         self._handle_cancel_or_close()
 
+    def cancel_and_close(self) -> None:
+        """Cancel any active task and close the dialog once it settles."""
+        self._close_after_settle = True
+        if self._active_task_id is None:
+            self._disconnect_controller()
+            super().reject()
+            return
+        self._request_cancel()
+
     def trigger_rescan(self) -> None:
         self.start_scan()
 
     def invalidate_results(self, notice: str) -> None:
         """Clear displayed scan results after file type configuration changes."""
+        self._preserved_message = self._message_edit.text()
         self._preview = None
         self._tree.clear()
         self._group_items.clear()
         self._unchanged_files.clear()
         self._unchanged_built = False
+        self._commit_feedback_label.hide()
+        self._commit_btn.hide()
+        self._commit_btn.setEnabled(False)
         if self._active_task_id is None:
             self._state = "stale"
             self._message_label.setText(notice)
@@ -315,29 +416,119 @@ class ScanChangesDialog(QDialog):
             self._cancel_or_close_btn.setText("关闭")
             self._cancel_or_close_btn.setEnabled(True)
 
+    def _has_committable_changes(self) -> bool:
+        if self._preview is None or self._preview.repo_id != self._repo_id:
+            return False
+        s = self._preview.summary
+        return (s.added + s.modified + s.deleted) > 0
+
+    def _update_commit_button_state(self) -> None:
+        raw_msg = self._message_edit.text()
+        valid_msg = bool(raw_msg.strip()) and "\x00" not in raw_msg
+        can_commit = (
+            self._state == "result"
+            and self._active_task_id is None
+            and self._has_committable_changes()
+            and valid_msg
+            and self._controller.active_repo_id == self._repo_id
+            and not self._controller.is_repo_busy(self._repo_id)
+        )
+        self._commit_btn.setEnabled(can_commit)
+
+    def _on_message_changed(self, text: str) -> None:
+        self._preserved_message = text
+        if "\x00" in text:
+            self._commit_feedback_label.setText("提交备注不能包含无效控制字符。")
+            self._commit_feedback_label.show()
+        elif self._commit_feedback_label.isVisible() and text.strip():
+            self._commit_feedback_label.hide()
+        self._update_commit_button_state()
+
+    def _on_repo_busy_changed(self, repo_id: str, _is_busy: bool) -> None:
+        if repo_id == self._repo_id:
+            self._update_commit_button_state()
+
     def start_scan(self) -> None:
         """Start (or restart) an asynchronous scan for this repository."""
         if self._active_task_id is not None:
             return
+
+        if self._message_edit.text():
+            self._preserved_message = self._message_edit.text()
 
         self._preview = None
         self._tree.clear()
         self._group_items.clear()
         self._unchanged_files.clear()
         self._unchanged_built = False
+        self._commit_feedback_label.hide()
 
         self._state = "scanning"
+        self._active_task_kind = "scan"
         self._cancelling = False
         self._progress_label.setText("正在启动工作区扫描...")
         self._progress_bar.setRange(0, 0)
         self._stack.setCurrentIndex(0)
         self._rescan_btn.hide()
+        self._commit_btn.hide()
+        self._commit_btn.setEnabled(False)
         self._cancel_or_close_btn.setText("取消扫描")
         self._cancel_or_close_btn.setEnabled(True)
 
         task_id = self._controller.scan_changes(self._repo_id)
         if task_id is None:
             self._show_terminal_message("error", "当前工程正在执行其他操作，请稍后重试。")
+            return
+        self._active_task_id = task_id
+
+    def start_commit(self) -> None:
+        """Start an asynchronous commit using the current validated ChangePreview."""
+        if self._active_task_id is not None or self._state != "result":
+            return
+        if self._preview is None or not self._has_committable_changes():
+            self._update_commit_button_state()
+            return
+
+        raw_msg = self._message_edit.text()
+        self._preserved_message = raw_msg
+        if "\x00" in raw_msg or not raw_msg.strip():
+            self._commit_feedback_label.setText("请输入有效的提交备注（非空且不含无效字符）。")
+            self._commit_feedback_label.show()
+            self._update_commit_button_state()
+            return
+
+        if self._controller.active_repo_id != self._repo_id:
+            self._update_commit_button_state()
+            return
+
+        self._commit_feedback_label.hide()
+        self._state = "committing"
+        self._active_task_kind = "commit"
+        self._cancelling = False
+        self._progress_label.setText("正在提交工程版本...")
+        self._progress_bar.setRange(0, 0)
+        self._stack.setCurrentIndex(0)
+        self._rescan_btn.hide()
+        self._commit_btn.hide()
+        self._commit_btn.setEnabled(False)
+        self._cancel_or_close_btn.setText("取消提交")
+        self._cancel_or_close_btn.setEnabled(True)
+
+        task_id = self._controller.commit_version(
+            self._repo_id, self._preview.token, raw_msg
+        )
+        if task_id is None:
+            # Repo busy before submission accepted: keep current valid preview & message.
+            self._active_task_kind = None
+            self._state = "result"
+            self._stack.setCurrentIndex(1)
+            self._rescan_btn.show()
+            self._commit_btn.show()
+            self._cancel_or_close_btn.setText("关闭")
+            self._cancel_or_close_btn.setEnabled(True)
+            self._commit_feedback_label.setText("当前工程正在执行其他操作，请稍后重试。")
+            self._commit_feedback_label.show()
+            self._update_commit_button_state()
             return
         self._active_task_id = task_id
 
@@ -424,8 +615,12 @@ class ScanChangesDialog(QDialog):
 
         self._stack.setCurrentIndex(1)
         self._rescan_btn.show()
+        self._commit_btn.show()
         self._cancel_or_close_btn.setText("关闭")
         self._cancel_or_close_btn.setEnabled(True)
+        if self._preserved_message and self._message_edit.text() != self._preserved_message:
+            self._message_edit.setText(self._preserved_message)
+        self._update_commit_button_state()
 
     @staticmethod
     def _expand_all_descendants(item: QTreeWidgetItem) -> None:
@@ -449,21 +644,24 @@ class ScanChangesDialog(QDialog):
         self._unchanged_built = True
 
     def _show_terminal_message(
-        self, state: Literal["error", "cancelled"], message: str
+        self, state: Literal["error", "cancelled", "stale"], message: str
     ) -> None:
         self._active_task_id = None
+        self._active_task_kind = None
         self._cancelling = False
         self._state = state
         self._message_label.setText(message)
         self._stack.setCurrentIndex(2)
         self._rescan_btn.show()
+        self._commit_btn.hide()
+        self._commit_btn.setEnabled(False)
         self._cancel_or_close_btn.setText("关闭")
         self._cancel_or_close_btn.setEnabled(True)
 
     # ------------------------------------------------------------ Controller slots
 
     def _on_scan_progress(self, task_id: int, progress: TaskProgress) -> None:
-        if task_id != self._active_task_id:
+        if task_id != self._active_task_id or self._active_task_kind != "scan":
             return
         val, maximum = map_progress_to_bar(progress)
         self._progress_bar.setRange(0, maximum)
@@ -475,20 +673,176 @@ class ScanChangesDialog(QDialog):
     def _on_scan_succeeded(
         self, task_id: int, repo_id: str, preview: ChangePreview
     ) -> None:
-        if task_id != self._active_task_id or repo_id != self._repo_id:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "scan"
+            or repo_id != self._repo_id
+        ):
             return
         self._active_task_id = None
+        self._active_task_kind = None
         self._cancelling = False
         self._render_preview(preview)
 
     def _on_scan_failed(
         self, task_id: int, repo_id: str, _code: str, message: str
     ) -> None:
-        if task_id != self._active_task_id or repo_id != self._repo_id:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "scan"
+            or repo_id != self._repo_id
+        ):
             return
         self._show_terminal_message("error", message)
 
     def _on_scan_cancelled(self, task_id: int, repo_id: str) -> None:
-        if task_id != self._active_task_id or repo_id != self._repo_id:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "scan"
+            or repo_id != self._repo_id
+        ):
+            return
+        if self._close_after_settle or self._controller.active_repo_id != self._repo_id:
+            self._active_task_id = None
+            self._active_task_kind = None
+            self._cancelling = False
+            self._preview = None
+            self._disconnect_controller()
+            super().reject()
             return
         self._show_terminal_message("cancelled", "扫描已取消。")
+
+    def _on_scan_settled(self, task_id: int, repo_id: str) -> None:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "scan"
+            or repo_id != self._repo_id
+        ):
+            return
+        self._active_task_id = None
+        self._active_task_kind = None
+        self._cancelling = False
+        self._preview = None
+        if self._close_after_settle or self._controller.active_repo_id != self._repo_id:
+            self._disconnect_controller()
+            super().reject()
+            return
+        self._show_terminal_message(
+            "stale", "工程状态或文件类型配置已变化，旧扫描结果已失效，请重新扫描。"
+        )
+
+    def _on_commit_progress(self, task_id: int, progress: TaskProgress) -> None:
+        if task_id != self._active_task_id or self._active_task_kind != "commit":
+            return
+        val, maximum = map_progress_to_bar(progress)
+        self._progress_bar.setRange(0, maximum)
+        if maximum > 0:
+            self._progress_bar.setValue(val)
+        if not self._cancelling:
+            self._progress_label.setText(format_progress_text(progress))
+
+    def _on_commit_succeeded(
+        self,
+        task_id: int,
+        repo_id: str,
+        commit: CommitRecord,
+        _origin_still_active: bool,
+    ) -> None:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "commit"
+            or repo_id != self._repo_id
+        ):
+            return
+        self._active_task_id = None
+        self._active_task_kind = None
+        self._cancelling = False
+        self._preview = None
+        self._preserved_message = ""
+        self._last_commit = commit
+        self._disconnect_controller()
+        super().accept()
+
+    def _on_commit_failed(
+        self, task_id: int, repo_id: str, code: str, message: str
+    ) -> None:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "commit"
+            or repo_id != self._repo_id
+        ):
+            return
+        self._active_task_id = None
+        self._active_task_kind = None
+        self._cancelling = False
+
+        if self._close_after_settle or self._controller.active_repo_id != self._repo_id:
+            self._preview = None
+            self._disconnect_controller()
+            super().reject()
+            return
+
+        # Pre-consumption errors preserve valid preview & message (§6.6).
+        if code in ("INVALID_ARGUMENT", "REPOSITORY_BUSY") and self._preview is not None:
+            self._state = "result"
+            self._stack.setCurrentIndex(1)
+            self._rescan_btn.show()
+            self._commit_btn.show()
+            self._cancel_or_close_btn.setText("关闭")
+            self._cancel_or_close_btn.setEnabled(True)
+            self._commit_feedback_label.setText(message)
+            self._commit_feedback_label.show()
+            self._update_commit_button_state()
+            return
+
+        # All other failures invalidate the old preview while preserving the user's message.
+        self._preview = None
+        self._tree.clear()
+        self._group_items.clear()
+        self._unchanged_files.clear()
+        self._unchanged_built = False
+
+        if code == "STALE_PREVIEW":
+            self._show_terminal_message(
+                "stale",
+                f"{message}\n已保留提交备注，请点击「重新扫描」并在确认新结果后再次提交。",
+            )
+            return
+
+        if code == "NO_CHANGES":
+            self._show_terminal_message("error", "没有可提交的文件变化。")
+            return
+
+        if code == "PROJECT_NOT_FOUND":
+            self._show_terminal_message(
+                "error", f"{message}\n请返回工程列表刷新工程状态。"
+            )
+            return
+
+        self._show_terminal_message(
+            "error",
+            f"{message}\n如无法确认是否已提交，请先刷新提交历史核对后再决定是否重新扫描。",
+        )
+
+    def _on_commit_cancelled(self, task_id: int, repo_id: str) -> None:
+        if (
+            task_id != self._active_task_id
+            or self._active_task_kind != "commit"
+            or repo_id != self._repo_id
+        ):
+            return
+        self._active_task_id = None
+        self._active_task_kind = None
+        self._cancelling = False
+        self._preview = None
+        self._tree.clear()
+        self._group_items.clear()
+        self._unchanged_files.clear()
+        self._unchanged_built = False
+        if self._close_after_settle or self._controller.active_repo_id != self._repo_id:
+            self._disconnect_controller()
+            super().reject()
+            return
+        self._show_terminal_message(
+            "cancelled", "提交已取消。已保留提交备注，重新提交前请先重新扫描。"
+        )

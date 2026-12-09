@@ -499,14 +499,20 @@ class MockVersionControlService:
         self._repo_seq: int = len(self._repos)
         self._token_seq: int = 0
         self._scanning_repos: set[str] = set()
+        self._committing_repos: set[str] = set()
+        self._latest_previews: dict[str, tuple[ChangePreview, int]] = {}
 
         # Deterministic test hooks (never used in production UI flows)
         self.list_projects_error: VersionControlError | None = None
         self.list_file_types_error: VersionControlError | None = None
         self.fail_detail_once: dict[tuple[str, str], VersionControlError] = {}
+        self.fail_project_once: dict[str, VersionControlError] = {}
+        self.fail_history_once: dict[str, VersionControlError] = {}
+        self.fail_snapshot_once: dict[tuple[str, str], VersionControlError] = {}
         self.history_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.project_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.detail_gates: dict[tuple[str, str], tuple[threading.Event, threading.Event]] = {}
+        self.snapshot_gates: dict[tuple[str, str], tuple[threading.Event, threading.Event]] = {}
 
         # P6.2 deterministic hooks
         self.register_error: VersionControlError | None = None
@@ -524,6 +530,14 @@ class MockVersionControlService:
         self.scan_progress_steps: list[TaskProgress] | None = None
         self.custom_scan_files: dict[str, tuple[FileChange, ...]] = {}
         self.scan_calls: list[str] = []
+
+        # P6.3 deterministic hooks
+        self.commit_error: VersionControlError | None = None
+        self.commit_error_once: dict[str, VersionControlError] = {}
+        self.commit_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.commit_publish_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.commit_progress_steps: list[TaskProgress] | None = None
+        self.commit_calls: list[tuple[str, str, str]] = []
 
     def set_removal_reason(
         self, repo_id: str, commit_id: str, relative_path: str, reason: RemovalReason
@@ -560,6 +574,9 @@ class MockVersionControlService:
             started.set()
             release.wait(timeout=5.0)
         with self._lock:
+            transient_err = self.fail_project_once.pop(repo_id, None)
+            if transient_err is not None:
+                raise transient_err
             repo = self._repos.get(repo_id)
             if repo is None:
                 raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
@@ -578,6 +595,9 @@ class MockVersionControlService:
             started.set()
             release.wait(timeout=5.0)
         with self._lock:
+            transient_err = self.fail_history_once.pop(repo_id, None)
+            if transient_err is not None:
+                raise transient_err
             repo = self._repos.get(repo_id)
             if repo is None:
                 raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
@@ -605,7 +625,16 @@ class MockVersionControlService:
             return detail
 
     def get_snapshot_files(self, repo_id: str, commit_id: str) -> tuple[SnapshotFile, ...]:
+        key = (repo_id, commit_id)
+        gate = self.snapshot_gates.get(key)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
         with self._lock:
+            transient_err = self.fail_snapshot_once.pop(key, None)
+            if transient_err is not None:
+                raise transient_err
             repo = self._repos.get(repo_id)
             if repo is None:
                 raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
@@ -746,6 +775,10 @@ class MockVersionControlService:
 
         with self._lock:
             self.update_file_types_calls.append((repo_id, validated_types))
+            if repo_id in self._committing_repos:
+                raise VersionControlError(
+                    "REPOSITORY_BUSY", "该工程正在提交版本，请稍后再修改文件类型。"
+                )
             repo = self._repos.get(repo_id)
             if repo is None:
                 raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
@@ -755,6 +788,7 @@ class MockVersionControlService:
             updated_project = replace(repo.project, file_type_ids=validated_types)
             repo.project = updated_project
             repo.config_revision += 1
+            self._latest_previews.pop(repo_id, None)
             return updated_project
 
     def scan_changes(self, repo_id: str, task: TaskContext) -> ChangePreview:
@@ -763,9 +797,9 @@ class MockVersionControlService:
             repo = self._repos.get(repo_id)
             if repo is None:
                 raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
-            if repo_id in self._scanning_repos:
+            if repo_id in self._scanning_repos or repo_id in self._committing_repos:
                 raise VersionControlError(
-                    "REPOSITORY_BUSY", "该工程正在执行扫描任务，请稍后重试。"
+                    "REPOSITORY_BUSY", "该工程正在执行其他操作，请稍后重试。"
                 )
             self._scanning_repos.add(repo_id)
             project = repo.project
@@ -821,7 +855,7 @@ class MockVersionControlService:
                 else:
                     files = _build_default_scan_files(repo)
                 summary = _summarize_changes(files)
-                return ChangePreview(
+                preview = ChangePreview(
                     repo_id=repo_id,
                     base_commit_id=repo.project.head_commit_id,
                     root_path=repo.project.root_path,
@@ -830,16 +864,154 @@ class MockVersionControlService:
                     summary=summary,
                     files=files,
                 )
+                self._latest_previews[repo_id] = (preview, repo.config_revision)
+                return preview
         finally:
             with self._lock:
                 self._scanning_repos.discard(repo_id)
 
-    # ---------------------------------------- Deferred P6.3/P6.4 operations
+    # ------------------------------------------------- P6.3 commit (Mock)
 
     def commit(
         self, repo_id: str, preview_token: str, message: str, task: TaskContext,
     ) -> CommitRecord:
-        raise VersionControlError("REPOSITORY_ERROR", "工程版本提交将在后续阶段接入。")
+        if not isinstance(message, str) or "\x00" in message or not message.strip():
+            raise VersionControlError("INVALID_ARGUMENT", "提交备注不能为空且不能包含无效字符。")
+        if not isinstance(preview_token, str) or not preview_token.strip():
+            raise VersionControlError("INVALID_ARGUMENT", "缺少有效的扫描确认令牌。")
+        clean_message = message.strip()
+
+        with self._lock:
+            self.commit_calls.append((repo_id, preview_token, clean_message))
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+
+            # Pre-acceptance errors (INVALID_ARGUMENT / REPOSITORY_BUSY) preserve token.
+            pre_err = self.commit_error_once.get(repo_id)
+            if pre_err is not None and pre_err.code in ("INVALID_ARGUMENT", "REPOSITORY_BUSY"):
+                self.commit_error_once.pop(repo_id, None)
+                raise pre_err
+            if self.commit_error is not None and self.commit_error.code in (
+                "INVALID_ARGUMENT",
+                "REPOSITORY_BUSY",
+            ):
+                raise self.commit_error
+
+            if repo_id in self._scanning_repos or repo_id in self._committing_repos:
+                raise VersionControlError(
+                    "REPOSITORY_BUSY", "该工程已有正在进行的任务，请稍后重试。"
+                )
+
+            latest = self._latest_previews.get(repo_id)
+            if (
+                latest is None
+                or latest[0].token != preview_token
+                or latest[0].kind != "commit"
+                or latest[0].base_commit_id != repo.project.head_commit_id
+                or latest[1] != repo.config_revision
+            ):
+                raise VersionControlError(
+                    "STALE_PREVIEW", "扫描结果已过期，请重新扫描并确认后再提交。"
+                )
+
+            # Consume token once attempt is accepted (§3.2).
+            preview, _preview_config_rev = self._latest_previews.pop(repo_id)
+            self._committing_repos.add(repo_id)
+
+        try:
+            with self._lock:
+                post_err = self.commit_error_once.pop(repo_id, None) or self.commit_error
+            if post_err is not None:
+                raise post_err
+
+            steps = self.commit_progress_steps
+            if steps is None:
+                steps = [
+                    TaskProgress(phase="正在复验工作区清单", completed=0, total=None, unit="files"),
+                    TaskProgress(phase="正在保存对象并写入版本", completed=1, total=2, unit="files"),
+                    TaskProgress(phase="正在完成版本发布", completed=2, total=2, unit="files"),
+                ]
+
+            for step in steps:
+                if task.is_cancelled():
+                    raise VersionControlError("CANCELLED", "提交已取消。")
+                task.report_progress(step)
+
+            gate = self.commit_gates.get(repo_id)
+            if gate is not None:
+                started, release = gate
+                started.set()
+                release.wait(timeout=5.0)
+
+            if task.is_cancelled():
+                raise VersionControlError("CANCELLED", "提交已取消。")
+
+            s = preview.summary
+            if s.added == 0 and s.modified == 0 and s.deleted == 0:
+                raise VersionControlError("NO_CHANGES", "没有可提交的文件变化。")
+
+            # Publish phase: once entered, cancellation no longer aborts the commit (§4.1).
+            pub_gate = self.commit_publish_gates.get(repo_id)
+            if pub_gate is not None:
+                pub_started, pub_release = pub_gate
+                pub_started.set()
+                pub_release.wait(timeout=5.0)
+
+            with self._lock:
+                repo = self._repos.get(repo_id)
+                if repo is None:
+                    raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+
+                new_version = repo.project.version_number + 1
+                new_commit_id = f"{repo_id}-c{new_version}"
+                timestamp = f"2026-12-09T16:{new_version:02d}:00Z"
+
+                new_snapshot_files = tuple(
+                    sorted(
+                        (
+                            fc.after
+                            for fc in preview.files
+                            if fc.status in ("ADDED", "MODIFIED", "UNCHANGED")
+                            and fc.after is not None
+                        ),
+                        key=lambda sf: sf.relative_path,
+                    )
+                )
+                detail_changes = tuple(
+                    fc
+                    for fc in preview.files
+                    if fc.status in ("ADDED", "MODIFIED", "DELETED")
+                )
+                new_commit = CommitRecord(
+                    repo_id=repo_id,
+                    commit_id=new_commit_id,
+                    parent_commit_id=repo.project.head_commit_id,
+                    version_number=new_version,
+                    message=clean_message,
+                    created_at=timestamp,
+                    file_count=len(new_snapshot_files),
+                    changes=s,
+                )
+                repo.commits.insert(0, new_commit)
+                repo.details[new_commit_id] = CommitDetail(
+                    commit=new_commit, file_changes=detail_changes
+                )
+                repo.snapshots[new_commit_id] = new_snapshot_files
+                repo.project = replace(
+                    repo.project,
+                    head_commit_id=new_commit_id,
+                    version_number=new_version,
+                    file_count=len(new_snapshot_files),
+                    last_commit_at=timestamp,
+                )
+                # Clear custom scan override if it was a one-shot change, or keep tests in control
+                return new_commit
+        finally:
+            with self._lock:
+                self._committing_repos.discard(repo_id)
+
+    # ---------------------------------------- Deferred P6.4+ operations
 
     def preview_rebind(
         self, repo_id: str, new_root_path: Path, task: TaskContext,
