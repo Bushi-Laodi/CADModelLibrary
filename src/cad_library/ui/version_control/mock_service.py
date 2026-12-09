@@ -539,6 +539,12 @@ class MockVersionControlService:
         self.commit_progress_steps: list[TaskProgress] | None = None
         self.commit_calls: list[tuple[str, str, str]] = []
 
+        # P6.4 deterministic hooks
+        self.compare_error: VersionControlError | None = None
+        self.compare_error_once: dict[str, VersionControlError] = {}
+        self.compare_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.compare_calls: list[tuple[str, str, str]] = []
+
     def set_removal_reason(
         self, repo_id: str, commit_id: str, relative_path: str, reason: RemovalReason
     ) -> None:
@@ -1034,7 +1040,65 @@ class MockVersionControlService:
     def compare_versions(
         self, repo_id: str, base_commit_id: str, target_commit_id: str, task: TaskContext,
     ) -> tuple[FileChange, ...]:
-        raise VersionControlError("REPOSITORY_ERROR", "版本比较功能将在 P6.3 阶段接入。")
+        if (
+            not isinstance(repo_id, str)
+            or not repo_id.strip()
+            or not isinstance(base_commit_id, str)
+            or not base_commit_id.strip()
+            or not isinstance(target_commit_id, str)
+            or not target_commit_id.strip()
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "仓库与版本标识不能为空。")
+        if base_commit_id == target_commit_id:
+            raise VersionControlError("INVALID_ARGUMENT", "基准版本与目标版本不能相同。")
+
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "版本比较已取消。")
+
+        with self._lock:
+            self.compare_calls.append((repo_id, base_commit_id, target_commit_id))
+            err = self.compare_error_once.pop(repo_id, None) or self.compare_error
+            if err is not None:
+                raise err
+
+        gate = self.compare_gates.get(repo_id)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
+
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "版本比较已取消。")
+
+        with self._lock:
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            if base_commit_id not in repo.snapshots:
+                raise VersionControlError(
+                    "COMMIT_NOT_FOUND", f"工程 {repo_id} 中未找到基准提交：{base_commit_id}"
+                )
+            if target_commit_id not in repo.snapshots:
+                raise VersionControlError(
+                    "COMMIT_NOT_FOUND", f"工程 {repo_id} 中未找到目标提交：{target_commit_id}"
+                )
+            base_map = {sf.relative_path: sf for sf in repo.snapshots[base_commit_id]}
+            target_map = {sf.relative_path: sf for sf in repo.snapshots[target_commit_id]}
+
+        changes: list[FileChange] = []
+        for path in sorted(set(base_map) | set(target_map)):
+            if task.is_cancelled():
+                raise VersionControlError("CANCELLED", "版本比较已取消。")
+            before = base_map.get(path)
+            after = target_map.get(path)
+            if before is None and after is not None:
+                changes.append(FileChange(path, "ADDED", None, after, None))
+            elif before is not None and after is None:
+                changes.append(FileChange(path, "DELETED", before, None, None))
+            elif before is not None and after is not None and before.sha256 != after.sha256:
+                changes.append(FileChange(path, "MODIFIED", before, after, None))
+
+        return tuple(changes)
 
     def export_version(
         self, repo_id: str, commit_id: str, target_dir: Path, task: TaskContext,
