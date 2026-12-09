@@ -1,22 +1,24 @@
-"""Operation-level V1 publication and ownership-safe failure settlement."""
+"""Shared publication and ownership-safe recovery for registration and commits."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import sqlite3
 from threading import Event
 from typing import BinaryIO
 from uuid import uuid4
 
 from cad_library.config import VersionControlConfig
-from cad_library.contracts import ChangeSummary, CommitRecord, SnapshotFile, TaskContext, TaskProgress
-from cad_library.core.storage.version_control.hashing import check_cancelled
+from cad_library.contracts import ChangePreview, ChangeSummary, CommitRecord, SnapshotFile, TaskContext, TaskProgress
+from cad_library.core.storage.version_control.hashing import check_cancelled, digest_stream
 from cad_library.core.storage.version_control.object_store import ObjectStore
 from cad_library.core.storage.version_control.registration_staging import RegistrationStaging, StagedObject
-from cad_library.core.storage.version_control.workspace import read_workspace
+from cad_library.core.storage.version_control.workspace import ChunkCancellation, hold_root, read_workspace
 from cad_library.exceptions import VersionControlError
 from cad_library.repositories.version_control.database import VersionControlDatabase
-from cad_library.repositories.version_control.projects import Projects
+from cad_library.repositories.version_control.projects import Binding, Projects
 
 _LOG = logging.getLogger(__name__)
 
@@ -30,6 +32,11 @@ class _Operation:
     id: str
     repo_id: str
     commit_id: str
+    expected_head: str | None = None
+
+    @property
+    def kind(self) -> str:
+        return "register" if self.expected_head is None else "commit"
 
 
 class VersionRegistration:
@@ -41,7 +48,7 @@ class VersionRegistration:
 
     def require_writable(self) -> None:
         if self._blocked.is_set():
-            raise VersionControlError("REPOSITORY_ERROR", "注册状态待恢复，当前无法写入工程版本库。")
+            raise VersionControlError("REPOSITORY_ERROR", "版本发布状态待恢复，当前无法写入工程版本库。")
 
     def register(
         self, name: str, root: Path, root_handle: int, root_key: str, types: tuple[str, ...],
@@ -51,8 +58,97 @@ class VersionRegistration:
         with self._database.connect() as db:
             if Projects(db).bound(root_key):
                 raise VersionControlError("ROOT_ALREADY_BOUND", "该实际目录已经绑定到工程。")
-        check_cancelled(task)
         operation = _Operation(uuid4().hex, uuid4().hex, uuid4().hex)
+
+        def collect(staged: dict[str, StagedObject]) -> tuple[CommitRecord, tuple[SnapshotFile, ...]]:
+            def capture(relative: str, source: BinaryIO, chunk_task: TaskContext) -> tuple[str, int]:
+                item = self._capture(operation, staged, source, chunk_task)
+                return item.sha256, item.size_bytes
+
+            snapshot = read_workspace(root, root_handle, extensions, task, read_file=capture)
+            record = CommitRecord(
+                operation.repo_id, operation.commit_id, None, 1, "初始化工程", utc_now(),
+                len(snapshot), ChangeSummary(len(snapshot), 0, 0, 0),
+            )
+            return record, snapshot
+
+        def write(record: CommitRecord, snapshot: tuple[SnapshotFile, ...], staged: dict[str, StagedObject]) -> None:
+            self._commit(operation, record, name, root, root_key, types, snapshot)
+
+        return self._publish(operation, task, collect, write)
+
+    def commit_version(
+        self, binding: Binding, preview: ChangePreview, expected: tuple[SnapshotFile, ...],
+        message: str, extensions: frozenset[str], task: TaskContext,
+    ) -> CommitRecord:
+        operation = _Operation(uuid4().hex, binding.repo_id, uuid4().hex, binding.head.commit_id)
+        expected_hashes = {file.relative_path: file.sha256 for file in expected}
+        removals = {
+            change.relative_path: change.removal_reason for change in preview.files
+            if change.status == "DELETED" and change.removal_reason is not None
+        }
+        with self._database.connect() as db:
+            registered = Projects(db).object_sizes(binding.repo_id, set(expected_hashes.values()))
+
+        def collect(staged: dict[str, StagedObject]) -> tuple[CommitRecord, tuple[SnapshotFile, ...]]:
+            def capture(relative: str, source: BinaryIO, chunk_task: TaskContext) -> tuple[str, int]:
+                expected_hash = expected_hashes.get(relative)
+                if expected_hash is None or expected_hash in registered or expected_hash in staged:
+                    return digest_stream(source, chunk_task, source_error="SCAN_INCOMPLETE")
+                item = self._capture(operation, staged, source, chunk_task)
+                return item.sha256, item.size_bytes
+
+            with hold_root(binding.root_path, binding.root_key) as (handle, _):
+                snapshot = read_workspace(binding.root_path, handle, extensions, task, read_file=capture)
+            if snapshot != expected:
+                raise VersionControlError("STALE_PREVIEW", "工程内容与确认的预览不一致，请重新扫描。")
+            summary = preview.summary
+            if not (summary.added or summary.modified or summary.deleted):
+                raise VersionControlError("NO_CHANGES", "没有可提交的文件变化。")
+            self._verify_reused(binding.repo_id, snapshot, registered, task)
+            return CommitRecord(
+                binding.repo_id, operation.commit_id, binding.head.commit_id,
+                binding.head.version_number + 1, message, utc_now(), len(snapshot), summary,
+            ), snapshot
+
+        def write(record: CommitRecord, snapshot: tuple[SnapshotFile, ...], staged: dict[str, StagedObject]) -> None:
+            self._commit_version(operation, binding, record, snapshot, staged, removals)
+
+        return self._publish(operation, task, collect, write)
+
+    def _capture(
+        self, operation: _Operation, staged: dict[str, StagedObject], source: BinaryIO, task: TaskContext,
+    ) -> StagedObject:
+        item = self._staging.stage(operation.id, source, task)
+        previous = staged.setdefault(item.sha256, item)
+        if previous.size_bytes != item.size_bytes:
+            raise VersionControlError("REPOSITORY_CORRUPT", "相同摘要对应不同对象大小。")
+        return item
+
+    def _verify_reused(
+        self, repo_id: str, snapshot: tuple[SnapshotFile, ...], registered: dict[str, int], task: TaskContext,
+    ) -> None:
+        sizes: dict[str, int] = {}
+        for file in snapshot:
+            if sizes.setdefault(file.sha256, file.size_bytes) != file.size_bytes:
+                raise VersionControlError("REPOSITORY_CORRUPT", "快照内同一对象的大小不一致。")
+        reuse = registered.keys() & sizes.keys()
+        task.report_progress(TaskProgress("校验已有对象", 0, len(reuse), "files"))
+        chunks = ChunkCancellation(task)
+        for index, digest in enumerate(sorted(reuse), 1):
+            check_cancelled(task)
+            if registered[digest] != sizes[digest]:
+                raise VersionControlError("REPOSITORY_CORRUPT", "版本库对象大小与登记不一致。")
+            with self._objects.open_verified(repo_id, digest, chunks, size_bytes=sizes[digest]):
+                pass
+            task.report_progress(TaskProgress("校验已有对象", index, len(reuse), "files"))
+
+    def _publish(
+        self, operation: _Operation, task: TaskContext,
+        collect: Callable[[dict[str, StagedObject]], tuple[CommitRecord, tuple[SnapshotFile, ...]]],
+        write: Callable[[CommitRecord, tuple[SnapshotFile, ...], dict[str, StagedObject]], None],
+    ) -> CommitRecord:
+        check_cancelled(task)
         try:
             self._staging.create(operation.id)
         except (OSError, VersionControlError):
@@ -60,32 +156,28 @@ class VersionRegistration:
             raise
         staged: dict[str, StagedObject] = {}
 
-        def capture(source: BinaryIO, chunk_task: TaskContext) -> tuple[str, int]:
-            item = self._staging.stage(operation.id, source, chunk_task)
-            previous = staged.setdefault(item.sha256, item)
-            if previous.size_bytes != item.size_bytes:
-                raise VersionControlError("REPOSITORY_CORRUPT", "相同摘要对应不同对象大小。")
-            return item.sha256, item.size_bytes
-
         prepare_attempted = False
         prepared = False
         commit_attempted = False
         try:
-            snapshot = read_workspace(root, root_handle, extensions, task, read_file=capture)
-            record = CommitRecord(
-                operation.repo_id, operation.commit_id, None, 1, "初始化工程", utc_now(),
-                len(snapshot), ChangeSummary(len(snapshot), 0, 0, 0),
-            )
+            record, snapshot = collect(staged)
+            task.report_progress(TaskProgress("校验暂存对象", 0, len(staged), "files"))
+            chunks = ChunkCancellation(task)
+            for index, item in enumerate(staged.values(), 1):
+                self._objects.verify_staged(item, chunks)
+                task.report_progress(TaskProgress("校验暂存对象", index, len(staged), "files"))
+            check_cancelled(task)
             prepare_attempted = True
             self._prepare(operation, record.created_at, staged)
             prepared = True
-            task.report_progress(TaskProgress("发布初始版本", 0, None, "files"))
+            phase = "发布初始版本" if operation.kind == "register" else "发布版本"
+            task.report_progress(TaskProgress(phase, 0, None, "files"))
             check_cancelled(task)
             # Cancellation is closed for the whole operation, even for an empty V1.
             for item in staged.values():
                 self._objects.publish_staged(operation.repo_id, item)
             commit_attempted = True
-            self._commit(operation, record, name, root, root_key, types, snapshot)
+            write(record, snapshot, staged)
         except Exception:
             if not prepare_attempted:
                 self._cleanup(operation)
@@ -96,9 +188,15 @@ class VersionRegistration:
                     raise VersionControlError("REPOSITORY_ERROR", "注册日志与发布阶段不一致。")
             except (OSError, VersionControlError) as exc:
                 self._blocked.set()
-                _LOG.error("Unable to resolve P6 registration %s", operation.id)
-                raise VersionControlError("REPOSITORY_ERROR", "无法确认注册结果，已保留恢复记录。") from exc
+                _LOG.error("Unable to resolve P6 publication %s", operation.id)
+                message = "无法确认注册结果" if operation.kind == "register" else "无法确认提交结果"
+                raise VersionControlError("REPOSITORY_ERROR", message + "，已保留恢复记录。") from exc
             if state == "COMMITTED":
+                try:
+                    self._verify_committed(operation)
+                except (OSError, VersionControlError):
+                    self._blocked.set()
+                    raise
                 self._cleanup(operation, logged=True)
                 return record
             if state == "PREPARED":
@@ -110,14 +208,14 @@ class VersionRegistration:
         return record
 
     def recover(self) -> OSError | VersionControlError | None:
-        """Reconcile registration logs and private directories before accepting work."""
+        """Reconcile publication logs and private directories before accepting work."""
         failure: OSError | VersionControlError | None = None
         try:
             with self._database.connect() as db:
                 operations = [
                     _Operation(*row) for row in db.execute(
-                        """SELECT operation_id,repo_id,target_commit_id
-                           FROM publish_operations WHERE operation_type='register' ORDER BY operation_id""",
+                        """SELECT operation_id,repo_id,target_commit_id,expected_head
+                           FROM publish_operations ORDER BY operation_id""",
                     )
                 ]
                 logged_ids = {row[0] for row in db.execute("SELECT operation_id FROM publish_operations")}
@@ -162,6 +260,8 @@ class VersionRegistration:
                 _LOG.warning("P6 owned staging cleanup deferred for %s (%s)", operation_id, type(exc).__name__)
                 if failure is None:
                     failure = exc
+        if failure is not None:
+            self._blocked.set()
         return failure
 
     def _verify_committed(self, operation: _Operation) -> None:
@@ -177,8 +277,8 @@ class VersionRegistration:
             db.execute(
                 """INSERT INTO publish_operations
                    (operation_id,repo_id,operation_type,expected_head,target_commit_id,state,created_at)
-                   VALUES (?,?,'register',NULL,?,'PREPARED',?)""",
-                (operation.id, operation.repo_id, operation.commit_id, now),
+                   VALUES (?,?,?,?,?,'PREPARED',?)""",
+                (operation.id, operation.repo_id, operation.kind, operation.expected_head, operation.commit_id, now),
             )
             db.executemany(
                 "INSERT INTO publish_new_objects(operation_id,sha256,staged_file_id) VALUES (?,?,?)",
@@ -194,40 +294,77 @@ class VersionRegistration:
             if projects.bound(root_key):
                 raise VersionControlError("ROOT_ALREADY_BOUND", "该实际目录已经绑定到工程。")
             projects.create_v1(record, name, root, root_key, types, snapshot)
-            changed = db.execute(
-                """UPDATE publish_operations SET state='COMMITTED'
-                   WHERE operation_id=? AND repo_id=? AND target_commit_id=?
-                     AND operation_type='register' AND expected_head IS NULL AND state='PREPARED'""",
-                (operation.id, operation.repo_id, operation.commit_id),
-            ).rowcount
-            if changed != 1:
-                raise VersionControlError("REPOSITORY_ERROR", "注册发布日志状态不一致。")
+            self._mark_committed(db, operation)
+
+    def _commit_version(
+        self, operation: _Operation, binding: Binding, record: CommitRecord,
+        snapshot: tuple[SnapshotFile, ...], staged: dict[str, StagedObject], removals: dict[str, str],
+    ) -> None:
+        with self._database.transaction() as db:
+            Projects(db).append_version(
+                binding, record, snapshot, {digest: item.size_bytes for digest, item in staged.items()}, removals,
+            )
+            self._mark_committed(db, operation)
+
+    @staticmethod
+    def _mark_committed(db: sqlite3.Connection, operation: _Operation) -> None:
+        changed = db.execute(
+            """UPDATE publish_operations SET state='COMMITTED'
+               WHERE operation_id=? AND repo_id=? AND target_commit_id=?
+                 AND operation_type=? AND expected_head IS ? AND state='PREPARED'""",
+            (operation.id, operation.repo_id, operation.commit_id, operation.kind, operation.expected_head),
+        ).rowcount
+        if changed != 1:
+            raise VersionControlError("REPOSITORY_ERROR", "版本发布日志状态不一致。")
 
     def _state(self, operation: _Operation) -> str | None:
         with self._database.connect() as db:
-            row = db.execute(
-                "SELECT * FROM publish_operations WHERE operation_id=?", (operation.id,),
+            return self._read_state(db, operation)
+
+    @staticmethod
+    def _read_state(db: sqlite3.Connection, operation: _Operation) -> str | None:
+        row = db.execute(
+            "SELECT * FROM publish_operations WHERE operation_id=?", (operation.id,),
+        ).fetchone()
+        project = db.execute(
+            "SELECT head_commit_id FROM projects WHERE repo_id=?", (operation.repo_id,),
+        ).fetchone()
+
+        def commit(commit_id: str) -> sqlite3.Row | None:
+            return db.execute(
+                "SELECT parent_commit_id,version_number FROM commits WHERE repo_id=? AND commit_id=?",
+                (operation.repo_id, commit_id),
             ).fetchone()
-            project = db.execute(
-                "SELECT head_commit_id FROM projects WHERE repo_id=?", (operation.repo_id,),
-            ).fetchone()
-            commit = db.execute(
-                "SELECT version_number FROM commits WHERE repo_id=? AND commit_id=?",
-                (operation.repo_id, operation.commit_id),
-            ).fetchone()
-        if row is None and project is None and commit is None:
+
+        target = commit(operation.commit_id)
+        expected = operation.expected_head
+        head = project[0] if project is not None else None
+        old_state = (
+            project is None if expected is None else head == expected and commit(expected) is not None
+        )
+        if row is None and old_state and target is None:
             return None
         if row is not None and (
             row["repo_id"], row["target_commit_id"], row["operation_type"], row["expected_head"]
-        ) == (operation.repo_id, operation.commit_id, "register", None):
-            if row["state"] == "PREPARED" and project is None and commit is None:
+        ) == (operation.repo_id, operation.commit_id, operation.kind, expected):
+            if row["state"] == "PREPARED" and old_state and target is None:
                 return "PREPARED"
-            if (
-                row["state"] == "COMMITTED" and project is not None and commit is not None
-                and project[0] == operation.commit_id and commit[0] == 1
-            ):
-                return "COMMITTED"
-        raise VersionControlError("REPOSITORY_ERROR", "注册发布状态互相矛盾。")
+            if row["state"] == "COMMITTED" and target is not None and target[0] == expected:
+                visited: set[str] = set()
+                number: int | None = None
+                while head is not None and head not in visited:
+                    node = commit(head)
+                    if node is None or (number is not None and node[1] != number):
+                        break
+                    visited.add(head)
+                    parent, version = node
+                    if parent is None:
+                        if version == 1 and operation.commit_id in visited:
+                            return "COMMITTED"
+                        break
+                    head, number = parent, version - 1
+        raise VersionControlError("REPOSITORY_ERROR", "注册发布状态互相矛盾。" if expected is None
+                                  else "版本发布状态互相矛盾。")
 
     def _cleanup(self, operation: _Operation, *, logged: bool = False) -> OSError | VersionControlError | None:
         try:
@@ -244,6 +381,8 @@ class VersionRegistration:
     def _rollback(self, operation: _Operation) -> OSError | VersionControlError | None:
         try:
             with self._database.transaction() as db:
+                if self._read_state(db, operation) != "PREPARED":
+                    raise VersionControlError("REPOSITORY_ERROR", "无法确认补偿操作的发布前状态。")
                 planned = db.execute(
                     "SELECT sha256,staged_file_id FROM publish_new_objects WHERE operation_id=?",
                     (operation.id,),

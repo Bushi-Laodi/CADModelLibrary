@@ -1,4 +1,4 @@
-"""Synchronous P6.2 backend backed by an exclusively opened data root."""
+"""Synchronous version control backed by an exclusively opened data root."""
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -7,7 +7,7 @@ from functools import wraps
 from pathlib import Path
 from _thread import LockType
 from threading import Condition, Lock
-from typing import ParamSpec, TypeVar, cast
+from typing import Literal, ParamSpec, TypeVar, cast
 from uuid import uuid4
 
 from cad_library.config import VersionControlConfig
@@ -64,9 +64,22 @@ class _PreviewBasis:
 
 @dataclass
 class _RepositoryWork:
-    scan: LockType = field(default_factory=Lock)
+    guard: LockType = field(default_factory=Lock)
     configuration: LockType = field(default_factory=Lock)
+    active: set[str] = field(default_factory=set)
     preview: _PreviewBasis | None = None
+
+    @contextmanager
+    def occupy(self, operation: Literal["scan", "configuration", "commit"]) -> Iterator[None]:
+        with self.guard:
+            if operation in self.active or "commit" in self.active or (operation == "commit" and self.active):
+                raise VersionControlError("REPOSITORY_BUSY", "该工程已有冲突任务，请稍后重试。")
+            self.active.add(operation)
+        try:
+            yield
+        finally:
+            with self.guard:
+                self.active.remove(operation)
 
 
 def _type_ids(values: Sequence[str]) -> tuple[str, ...]:
@@ -179,7 +192,7 @@ class VersionControlService:
     def update_file_types(self, repo_id: str, file_type_ids: Sequence[str]) -> ProjectRecord:
         types = _type_ids(file_type_ids)
         work = self._work(repo_id)
-        with work.configuration:
+        with work.occupy("configuration"), work.configuration:
             with self._database.connect() as db:
                 binding = Projects(db).binding(repo_id)
             if types != binding.types:
@@ -194,9 +207,7 @@ class VersionControlService:
     @_display_errors
     def scan_changes(self, repo_id: str, task: TaskContext) -> ChangePreview:
         work = self._work(repo_id)
-        if not work.scan.acquire(blocking=False):
-            raise VersionControlError("REPOSITORY_BUSY", "该工程正在扫描，请稍后重试。")
-        try:
+        with work.occupy("scan"):
             check_cancelled(task)
             with self._database.connect() as db:
                 projects = Projects(db)
@@ -219,8 +230,6 @@ class VersionControlService:
                     )
                     work.preview = _PreviewBasis(binding, preview, current)
                     return preview
-        finally:
-            work.scan.release()
 
     @staticmethod
     def _project(binding: Binding) -> ProjectRecord:
@@ -283,8 +292,31 @@ class VersionControlService:
                 changes.append(FileChange(path, "MODIFIED", old, new, None))
         return CommitDetail(commit, tuple(changes))
 
+    @_display_errors
     def commit(self, repo_id: str, preview_token: str, message: str, task: TaskContext) -> CommitRecord:
-        raise NotImplementedError("P6.2 尚未开放后续版本提交。")
+        if (
+            not isinstance(repo_id, str) or not repo_id.strip() or "\0" in repo_id
+            or not isinstance(preview_token, str) or not preview_token or "\0" in preview_token
+            or not isinstance(message, str) or not message.strip() or "\0" in message
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "请输入有效的提交备注和扫描令牌。")
+        self._registration.require_writable()
+        work = self._work(repo_id)
+        with work.occupy("commit"):
+            with self._database.connect() as db:
+                binding = Projects(db).binding(repo_id)
+                with work.guard:
+                    basis = work.preview
+                    if (
+                        basis is None or basis.preview.token != preview_token
+                        or basis.preview.repo_id != repo_id or basis.preview.kind != "commit"
+                        or basis.binding != binding
+                    ):
+                        raise VersionControlError("STALE_PREVIEW", "扫描预览已过期，请重新扫描。")
+                    work.preview = None
+            return self._registration.commit_version(
+                binding, basis.preview, basis.snapshot, message.strip(), _extensions(binding.types), task,
+            )
 
     def preview_rebind(self, repo_id: str, new_root_path: Path, task: TaskContext) -> ChangePreview:
         raise NotImplementedError("P6.2 尚未开放重新绑定。")

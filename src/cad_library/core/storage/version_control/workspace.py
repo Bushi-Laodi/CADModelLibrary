@@ -46,7 +46,7 @@ def _state(stream: BinaryIO) -> _FileState:
     return _FileState(windows.file_identity(windows.stream_handle(stream)), status.st_size, status.st_mtime_ns)
 
 
-class _ChunkTask:
+class ChunkCancellation:
     """Keep chunk cancellation while the caller reports task-level file progress."""
 
     def __init__(self, task: TaskContext) -> None:
@@ -105,7 +105,7 @@ def _enumerate(root: Path, root_handle: int, extensions: frozenset[str], task: T
 
 def read_workspace(
     root: Path, root_handle: int, extensions: frozenset[str], task: TaskContext, *,
-    read_file: Callable[[BinaryIO, TaskContext], tuple[str, int]] | None = None,
+    read_file: Callable[[str, BinaryIO, TaskContext], tuple[str, int]] | None = None,
 ) -> tuple[SnapshotFile, ...]:
     """Read only complete scans and recheck all traversed directory and tracked file identities."""
     try:
@@ -115,7 +115,7 @@ def read_workspace(
         total = len(before.files)
         task.report_progress(TaskProgress("读取工程文件", 0, total, "files"))
         result: list[SnapshotFile] = []
-        chunks = _ChunkTask(task)
+        chunks = ChunkCancellation(task)
         for index, relative in enumerate(sorted(before.files), 1):
             check_cancelled(task)
             path = root / relative
@@ -130,7 +130,7 @@ def read_workspace(
                 if read_file is None:
                     digest, size = digest_stream(stream, chunks, source_error="SCAN_INCOMPLETE")
                 else:
-                    digest, size = read_file(stream, chunks)
+                    digest, size = read_file(relative, stream, chunks)
                 if _state(stream) != before.files[relative] or size != before.files[relative].size:
                     raise VersionControlError("SCAN_INCOMPLETE", "读取期间工程文件发生变化。")
             result.append(SnapshotFile(relative, digest, size))

@@ -85,6 +85,16 @@ class Projects:
             (repo_id, commit_id),
         ))
 
+    def object_sizes(self, repo_id: str, hashes: set[str]) -> dict[str, int]:
+        sizes = {}
+        for digest in hashes:
+            row = self._db.execute(
+                "SELECT size_bytes FROM objects WHERE repo_id = ? AND sha256 = ?", (repo_id, digest),
+            ).fetchone()
+            if row is not None:
+                sizes[digest] = row[0]
+        return sizes
+
     def update_file_types(self, binding: Binding, types: tuple[str, ...], now: str) -> None:
         repo = binding.repo_id
         self._db.execute("DELETE FROM project_file_types WHERE repo_id = ?", (repo,))
@@ -105,13 +115,41 @@ class Projects:
             (repo, name, str(root), root_key, now, now),
         )
         self._insert_types(repo, types)
+        self._insert_version(record, snapshot, {file.sha256: file.size_bytes for file in snapshot})
+        self._db.execute("UPDATE projects SET head_commit_id = ? WHERE repo_id = ?", (commit, repo))
+
+    def append_version(
+        self, binding: Binding, record: CommitRecord, snapshot: tuple[SnapshotFile, ...],
+        new_objects: dict[str, int], removals: dict[str, str],
+    ) -> None:
+        if self.binding(binding.repo_id) != binding:
+            raise VersionControlError("STALE_PREVIEW", "工程绑定、版本或文件类型已变化，请重新扫描。")
+        self._insert_version(record, snapshot, new_objects)
+        self._db.executemany(
+            """INSERT INTO commit_removals(repo_id,commit_id,relative_path,removal_reason)
+               VALUES (?,?,?,?)""",
+            ((record.repo_id, record.commit_id, path, reason) for path, reason in removals.items()),
+        )
+        changed = self._db.execute(
+            """UPDATE projects SET head_commit_id=?, updated_at=?
+               WHERE repo_id=? AND head_commit_id=? AND config_revision=?""",
+            (record.commit_id, record.created_at, binding.repo_id, binding.head.commit_id, binding.revision),
+        ).rowcount
+        if changed != 1:
+            raise VersionControlError("STALE_PREVIEW", "工程版本已变化，请重新扫描。")
+
+    def _insert_version(
+        self, record: CommitRecord, snapshot: tuple[SnapshotFile, ...], objects: dict[str, int],
+    ) -> None:
+        repo, commit, now = record.repo_id, record.commit_id, record.created_at
+        counts = record.changes
         self._db.execute(
             """INSERT INTO commits(repo_id,commit_id,parent_commit_id,version_number,message,created_at,
                    file_count,added,modified,deleted,unchanged)
-               VALUES (?,?,NULL,1,?,?,?, ?,0,0,0)""",
-            (repo, commit, record.message, now, record.file_count, record.changes.added),
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (repo, commit, record.parent_commit_id, record.version_number, record.message, now,
+             record.file_count, counts.added, counts.modified, counts.deleted, counts.unchanged),
         )
-        objects = {file.sha256: file.size_bytes for file in snapshot}
         self._db.executemany(
             "INSERT INTO objects(repo_id,sha256,size_bytes,created_at) VALUES (?,?,?,?)",
             ((repo, digest, size, now) for digest, size in objects.items()),
@@ -120,7 +158,6 @@ class Projects:
             "INSERT INTO snapshot_files(repo_id,commit_id,relative_path,sha256) VALUES (?,?,?,?)",
             ((repo, commit, file.relative_path, file.sha256) for file in snapshot),
         )
-        self._db.execute("UPDATE projects SET head_commit_id = ? WHERE repo_id = ?", (commit, repo))
 
     def _insert_types(self, repo_id: str, types: tuple[str, ...]) -> None:
         self._db.executemany(

@@ -118,13 +118,7 @@ class ObjectStore:
                 directory_chain(target.parent, create=True) as target_dir,
             ):
                 with windows.open_reader(staged.path) as source:
-                    self._verify_managed_file(stage_dir, source, staged.path.name)
-                    handle = windows.stream_handle(source)
-                    if (
-                        windows.file_identity(handle) != staged.file_id
-                        or os.fstat(source.fileno()).st_size != staged.size_bytes
-                    ):
-                        raise VersionControlError("STORAGE_ERROR", "暂存对象身份或大小已变化。")
+                    self._verify_staged_file(stage_dir, source, staged)
                 published = self._rename_or_reuse(
                     staged.path, stage_dir, target, target_dir, repo_id, staged.sha256, staged.size_bytes,
                 )
@@ -136,6 +130,26 @@ class ObjectStore:
                 return published
         except OSError as exc:
             raise VersionControlError("STORAGE_ERROR", "无法发布注册对象。") from exc
+
+    def verify_staged(self, staged: StagedObject, task: TaskContext) -> None:
+        staging = RegistrationStaging(self._root)
+        operation_id = staging.validate_payload(staged.path)
+        try:
+            with staging.hold_operation(operation_id) as (_, directory), windows.open_reader(staged.path) as source:
+                self._verify_staged_file(directory, source, staged)
+                if digest_stream(source, task) != (staged.sha256, staged.size_bytes):
+                    raise VersionControlError("STORAGE_ERROR", "暂存对象内容已变化。")
+        except OSError as exc:
+            raise VersionControlError("STORAGE_ERROR", "无法校验暂存对象。") from exc
+
+    @classmethod
+    def _verify_staged_file(cls, directory: int, source: BinaryIO, staged: StagedObject) -> None:
+        cls._verify_managed_file(directory, source, staged.path.name)
+        if (
+            windows.file_identity(windows.stream_handle(source)) != staged.file_id
+            or os.fstat(source.fileno()).st_size != staged.size_bytes
+        ):
+            raise VersionControlError("STORAGE_ERROR", "暂存对象身份或大小已变化。")
 
     @staticmethod
     def _verify_managed_file(parent: int, stream: BinaryIO, name: str) -> None:
