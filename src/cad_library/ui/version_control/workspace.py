@@ -25,9 +25,11 @@ from cad_library.ui.version_control.dialogs import (
     CompareVersionsDialog,
     ExportVersionDialog,
     FileTypesDialog,
+    RebindProjectDialog,
     RegisterProjectDialog,
     ScanChangesDialog,
     SnapshotDialog,
+    VerifyRepositoryDialog,
 )
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
@@ -83,13 +85,21 @@ class VersionControlWorkspace(QWidget):
         self._compare_dialog: CompareVersionsDialog | None = None
         self._export_dialog: ExportVersionDialog | None = None
         self._closing_export_dialogs: set[ExportVersionDialog] = set()
+        self._rebind_dialog: RebindProjectDialog | None = None
+        self._closing_rebind_dialogs: set[RebindProjectDialog] = set()
+        self._verify_dialog: VerifyRepositoryDialog | None = None
+        self._closing_verify_dialogs: set[VerifyRepositoryDialog] = set()
         self._pending_commit_notice: str | None = None
         self._pending_commit_project_ok: bool = False
         self._pending_commit_history_ok: bool = False
         self._pending_commit_refresh_error: str | None = None
+        self._controller_shutdown_done: bool = False
+        self._preview_shutdown_done: bool = False
+        self._shutdown_emitted: bool = False
         self._unattached_shutdown_emitted: bool = False
 
         self._build_ui()
+        self._project_page.preview_panel.set_service(self._service)
         self._connect_signals()
         if self._service is None:
             self.show_unavailable("工程版本管理服务尚未连接。")
@@ -182,11 +192,16 @@ class VersionControlWorkspace(QWidget):
         self._project_page.refresh_requested.connect(self._on_project_refresh_requested)
         self._project_page.file_types_requested.connect(self.open_file_types_dialog)
         self._project_page.scan_requested.connect(self.open_scan_dialog)
+        self._project_page.rebind_requested.connect(self.open_rebind_dialog)
         self._project_page.compare_requested.connect(self.open_compare_dialog)
+        self._project_page.verify_requested.connect(self.open_verify_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
         self._project_page.snapshot_requested.connect(self.open_snapshot_dialog)
         self._project_page.export_requested.connect(self.open_export_dialog)
+        self._project_page.preview_panel.shutdown_finished.connect(
+            self._on_preview_shutdown_finished
+        )
 
         if self._controller is None:
             return
@@ -209,9 +224,10 @@ class VersionControlWorkspace(QWidget):
         self._controller.register_succeeded.connect(self._on_register_succeeded)
         self._controller.file_types_updated.connect(self._on_file_types_updated)
         self._controller.commit_succeeded.connect(self._on_commit_succeeded)
+        self._controller.rebind_confirm_succeeded.connect(self._on_rebind_confirmed)
         self._controller.repo_busy_changed.connect(self._on_repo_busy_changed)
 
-        self._controller.shutdown_finished.connect(self.shutdown_finished)
+        self._controller.shutdown_finished.connect(self._on_controller_shutdown_finished)
 
     # ------------------------------------------------------------ Public API
 
@@ -238,8 +254,8 @@ class VersionControlWorkspace(QWidget):
     @property
     def is_shutdown(self) -> bool:
         if self._controller is None:
-            return self._unattached_shutdown_emitted
-        return self._controller.is_shutdown
+            return self._unattached_shutdown_emitted and self._project_page.preview_panel.is_shutdown
+        return self._controller.is_shutdown and self._project_page.preview_panel.is_shutdown
 
     @property
     def is_unavailable(self) -> bool:
@@ -260,6 +276,9 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
         self._dismiss_export_dialog()
+        self._dismiss_rebind_dialog()
+        self._dismiss_verify_dialog()
+        self._project_page.preview_panel.clear()
         if self._register_dialog is not None:
             self._register_dialog.trigger_cancel()
         if self._file_types_dialog is not None:
@@ -310,6 +329,22 @@ class VersionControlWorkspace(QWidget):
         self._closing_export_dialogs.add(old_dialog)
         old_dialog.cancel_and_close()
 
+    def _dismiss_rebind_dialog(self) -> None:
+        if self._rebind_dialog is None:
+            return
+        old_dialog = self._rebind_dialog
+        self._rebind_dialog = None
+        self._closing_rebind_dialogs.add(old_dialog)
+        old_dialog.cancel_and_close()
+
+    def _dismiss_verify_dialog(self) -> None:
+        if self._verify_dialog is None:
+            return
+        old_dialog = self._verify_dialog
+        self._verify_dialog = None
+        self._closing_verify_dialogs.add(old_dialog)
+        old_dialog.cancel_and_close()
+
     def show_project_list(self) -> None:
         if self.is_unavailable or self._controller is None:
             return
@@ -317,6 +352,9 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
         self._dismiss_export_dialog()
+        self._dismiss_rebind_dialog()
+        self._dismiss_verify_dialog()
+        self._project_page.preview_panel.clear()
         self._pending_commit_notice = None
         self._current_view = "list"
         self._controller.leave_project()
@@ -332,6 +370,9 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
         self._dismiss_export_dialog()
+        self._dismiss_rebind_dialog()
+        self._dismiss_verify_dialog()
+        self._project_page.preview_panel.clear()
         self._pending_commit_notice = None
         self._current_view = "project"
         self._back_btn.show()
@@ -459,10 +500,24 @@ class VersionControlWorkspace(QWidget):
         dialog = SnapshotDialog(
             self._controller, repo_id, commit_id, version_number, parent=self
         )
+        dialog.file_selected.connect(self._on_snapshot_file_selected)
         dialog.finished.connect(self._on_snapshot_dialog_closed)
         self._snapshot_dialog = dialog
         dialog.show()
         return dialog
+
+    def _on_snapshot_file_selected(
+        self,
+        repo_id: str,
+        commit_id: str,
+        version_label: str,
+        relative_path: str,
+        status: str,
+    ) -> None:
+        if self._controller is not None and self._controller.active_repo_id == repo_id:
+            self._project_page.preview_panel.load_historical_file(
+                repo_id, commit_id, relative_path, version_label, status
+            )
 
     def _on_snapshot_dialog_closed(self, _result: int) -> None:
         self._snapshot_dialog = None
@@ -535,6 +590,91 @@ class VersionControlWorkspace(QWidget):
             self._export_dialog = None
         self._closing_export_dialogs.discard(dialog)
 
+    def open_rebind_dialog(
+        self,
+        _repo_id: str | None = None,
+        *,
+        directory_picker: Callable[[QWidget, str], str] | None = None,
+    ) -> RebindProjectDialog | None:
+        """Open the rebind directory dialog for the active project."""
+        if self.is_unavailable or self._controller is None:
+            return None
+        project = self._project_page.project
+        if project is None or self._controller.is_repo_busy(project.repo_id):
+            return None
+        if self._rebind_dialog is not None and self._rebind_dialog.isVisible():
+            self._rebind_dialog.raise_()
+            self._rebind_dialog.activateWindow()
+            return self._rebind_dialog
+        dialog = RebindProjectDialog(
+            self._controller,
+            project,
+            directory_picker=directory_picker,
+            parent=self,
+        )
+        dialog.finished.connect(
+            lambda _res, dlg=dialog: self._on_rebind_dialog_closed(dlg)
+        )
+        self._rebind_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_rebind_dialog_closed(self, dialog: RebindProjectDialog) -> None:
+        if self._rebind_dialog is dialog:
+            self._rebind_dialog = None
+        self._closing_rebind_dialogs.discard(dialog)
+
+    def _on_rebind_confirmed(
+        self,
+        _task_id: int,
+        repo_id: str,
+        project: ProjectRecord,
+        origin_still_active: bool,
+    ) -> None:
+        if self._scan_dialog is not None and self._scan_dialog.repo_id == repo_id:
+            self._scan_dialog.invalidate_results(
+                "工程根目录已重新绑定，旧扫描结果已清除，请重新扫描。"
+            )
+        self.refresh_projects()
+        if (
+            origin_still_active
+            and self._current_view == "project"
+            and self._controller is not None
+            and self._controller.active_repo_id == repo_id
+        ):
+            self._project_page.set_project(project)
+            self._footer_label.setText(
+                f"{project.name} · 目录已重新绑定 · 当前版本 V{project.version_number}"
+            )
+
+    def open_verify_dialog(
+        self, _repo_id: str | None = None
+    ) -> VerifyRepositoryDialog | None:
+        """Open the read-only repository integrity check dialog."""
+        if self.is_unavailable or self._controller is None:
+            return None
+        project = self._project_page.project
+        if project is None:
+            return None
+        if self._verify_dialog is not None and self._verify_dialog.isVisible():
+            self._verify_dialog.raise_()
+            self._verify_dialog.activateWindow()
+            return self._verify_dialog
+        dialog = VerifyRepositoryDialog(
+            self._controller, project.repo_id, project.name, parent=self
+        )
+        dialog.finished.connect(
+            lambda _res, dlg=dialog: self._on_verify_dialog_closed(dlg)
+        )
+        self._verify_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_verify_dialog_closed(self, dialog: VerifyRepositoryDialog) -> None:
+        if self._verify_dialog is dialog:
+            self._verify_dialog = None
+        self._closing_verify_dialogs.discard(dialog)
+
     def _on_commit_succeeded(
         self,
         _task_id: int,
@@ -573,12 +713,45 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_export_dialog()
         for old_export in list(self._closing_export_dialogs):
             old_export.cancel_and_close()
+        self._dismiss_rebind_dialog()
+        for old_rebind in list(self._closing_rebind_dialogs):
+            old_rebind.cancel_and_close()
+        self._dismiss_verify_dialog()
+        for old_verify in list(self._closing_verify_dialogs):
+            old_verify.cancel_and_close()
+
+        preview = self._project_page.preview_panel
+        self._preview_shutdown_done = preview.is_shutdown
+        if not self._preview_shutdown_done:
+            preview.begin_shutdown()
+
         if self._controller is None:
-            if not self._unattached_shutdown_emitted:
-                self._unattached_shutdown_emitted = True
-                QTimer.singleShot(0, self.shutdown_finished.emit)
+            self._controller_shutdown_done = True
+            self._unattached_shutdown_emitted = True
+            self._maybe_emit_shutdown_finished()
             return
-        self._controller.begin_shutdown()
+
+        self._controller_shutdown_done = self._controller.is_shutdown
+        if not self._controller_shutdown_done:
+            self._controller.begin_shutdown()
+        self._maybe_emit_shutdown_finished()
+
+    def _on_controller_shutdown_finished(self) -> None:
+        self._controller_shutdown_done = True
+        self._maybe_emit_shutdown_finished()
+
+    def _on_preview_shutdown_finished(self) -> None:
+        self._preview_shutdown_done = True
+        self._maybe_emit_shutdown_finished()
+
+    def _maybe_emit_shutdown_finished(self) -> None:
+        if (
+            self._controller_shutdown_done
+            and self._preview_shutdown_done
+            and not self._shutdown_emitted
+        ):
+            self._shutdown_emitted = True
+            QTimer.singleShot(0, self.shutdown_finished.emit)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -38,8 +38,12 @@ class SnapshotDialog(QDialog):
     """Read-only dialog listing all ``SnapshotFile`` paths and sizes for a commit.
 
     Loads asynchronously via ``VersionControlController.load_snapshot_files`` and
-    works even when the project workspace is ``UNAVAILABLE``.
+    works even when the project workspace is ``UNAVAILABLE``. Clicking a file row
+    emits ``file_selected`` so the right-hand 3D preview panel can display it.
     """
+
+    file_selected = pyqtSignal(str, str, str, str, str)
+    # (repo_id, commit_id, version_label, relative_path, status)
 
     def __init__(
         self,
@@ -101,6 +105,7 @@ class SnapshotDialog(QDialog):
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.cellClicked.connect(self._on_cell_clicked)
         self._stack.addWidget(self._table)
 
         # Page 2: Empty snapshot
@@ -192,6 +197,23 @@ class SnapshotDialog(QDialog):
                 )
             )
         return rows
+
+    def select_file_row(self, row: int) -> None:
+        self._on_cell_clicked(row, 0)
+
+    def _on_cell_clicked(self, row: int, _column: int) -> None:
+        item = self._table.item(row, 0)
+        if item is None:
+            return
+        relative_path = item.text()
+        if relative_path:
+            self.file_selected.emit(
+                self._repo_id,
+                self._commit_id,
+                f"来源 V{self._version_number}",
+                relative_path,
+                "UNCHANGED",
+            )
 
     def reload(self) -> None:
         self._state = "loading"

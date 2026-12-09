@@ -11,6 +11,8 @@ for isolated frontend development and unit testing, NOT real backend persistence
 from __future__ import annotations
 
 import hashlib
+import shutil
+import tempfile
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -30,6 +32,7 @@ from cad_library.contracts import (
     SnapshotFile,
     TaskContext,
     TaskProgress,
+    VerificationIssue,
     VerifyReport,
 )
 from cad_library.exceptions import VersionControlError
@@ -500,7 +503,12 @@ class MockVersionControlService:
         self._token_seq: int = 0
         self._scanning_repos: set[str] = set()
         self._committing_repos: set[str] = set()
+        self._rebinding_repos: set[str] = set()
         self._latest_previews: dict[str, tuple[ChangePreview, int]] = {}
+        self._latest_rebind_previews: dict[str, tuple[ChangePreview, int]] = {}
+        self._preview_seq: int = 0
+        self._active_previews: dict[str, Path] = {}
+        self._preview_tmp_dir: Path | None = None
 
         # Deterministic test hooks (never used in production UI flows)
         self.list_projects_error: VersionControlError | None = None
@@ -553,6 +561,30 @@ class MockVersionControlService:
         self.export_progress_steps: list[TaskProgress] | None = None
         self.export_calls: list[tuple[str, str, Path]] = []
         self.exported_targets: set[str] = set()
+
+        # P6.6 deterministic hooks
+        self.rebind_preview_error: VersionControlError | None = None
+        self.rebind_preview_error_once: dict[str, VersionControlError] = {}
+        self.rebind_preview_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.rebind_confirm_error: VersionControlError | None = None
+        self.rebind_confirm_error_once: dict[str, VersionControlError] = {}
+        self.rebind_confirm_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.rebind_publish_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.custom_rebind_files: dict[str, tuple[FileChange, ...]] = {}
+        self.rebind_confirm_calls: list[tuple[str, str]] = []
+
+        self.verify_error: VersionControlError | None = None
+        self.verify_error_once: dict[str, VersionControlError] = {}
+        self.verify_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.verify_issues: dict[str, tuple[VerificationIssue, ...]] = {}
+        self.verify_calls: list[str] = []
+
+        self.preview_error: VersionControlError | None = None
+        self.preview_error_once: dict[tuple[str, str, str], VersionControlError] = {}
+        self.preview_gates: dict[tuple[str, str, str], tuple[threading.Event, threading.Event]] = {}
+        self.preview_fixture_by_key: dict[tuple[str, str, str], Path] = {}
+        self.prepare_preview_calls: list[tuple[str, str, str]] = []
+        self.released_preview_ids: list[str] = []
 
     def set_removal_reason(
         self, repo_id: str, commit_id: str, relative_path: str, reason: RemovalReason
@@ -1031,20 +1063,302 @@ class MockVersionControlService:
     def preview_rebind(
         self, repo_id: str, new_root_path: Path, task: TaskContext,
     ) -> ChangePreview:
-        raise VersionControlError("REPOSITORY_ERROR", "重新绑定目录将在 P6.3 阶段接入。")
+        if (
+            not isinstance(repo_id, str)
+            or not repo_id.strip()
+            or not isinstance(new_root_path, Path)
+            or not new_root_path.is_absolute()
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "候选工程根目录必须是有效的绝对路径。")
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "重新绑定预览已取消。")
+
+        norm_new = str(new_root_path).replace("\\", "/").rstrip("/").lower()
+        with self._lock:
+            err = self.rebind_preview_error_once.pop(repo_id, None) or self.rebind_preview_error
+            if err is not None:
+                raise err
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            norm_cur = str(repo.project.root_path).replace("\\", "/").rstrip("/").lower()
+            if repo.project.workspace_status == "AVAILABLE" and norm_new == norm_cur:
+                raise VersionControlError(
+                    "INVALID_ARGUMENT", "候选目录与当前在线工程目录相同，请选择新目录。"
+                )
+            for other_id, other in self._repos.items():
+                if other_id != repo_id:
+                    other_norm = str(other.project.root_path).replace("\\", "/").rstrip("/").lower()
+                    if other_norm == norm_new:
+                        raise VersionControlError(
+                            "ROOT_ALREADY_BOUND", "该目录已绑定给其他工程，请选择其他目录。"
+                        )
+            start_config_rev = repo.config_revision
+            start_head = repo.project.head_commit_id
+
+        task.report_progress(
+            TaskProgress(phase="正在扫描候选目录", completed=0, total=None, unit="files")
+        )
+        gate = self.rebind_preview_gates.get(repo_id)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "重新绑定预览已取消。")
+
+        with self._lock:
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            if (
+                repo.config_revision != start_config_rev
+                or repo.project.head_commit_id != start_head
+            ):
+                raise VersionControlError(
+                    "SCAN_INCOMPLETE", "扫描候选目录期间工程状态发生变化，请重新扫描。"
+                )
+            self._token_seq += 1
+            token = f"mock-rebind-token-{repo_id}-{repo.config_revision}-{self._token_seq}"
+            custom = self.custom_rebind_files.get(repo_id)
+            if custom is not None:
+                files = tuple(sorted(custom, key=lambda fc: fc.relative_path))
+            else:
+                head_snaps = repo.snapshots.get(repo.project.head_commit_id, ())
+                files = tuple(
+                    FileChange(sf.relative_path, "UNCHANGED", sf, sf, None)
+                    for sf in sorted(head_snaps, key=lambda s: s.relative_path)
+                )
+            summary = _summarize_changes(files)
+            preview = ChangePreview(
+                repo_id=repo_id,
+                base_commit_id=repo.project.head_commit_id,
+                root_path=new_root_path,
+                kind="rebind",
+                token=token,
+                summary=summary,
+                files=files,
+            )
+            self._latest_rebind_previews[repo_id] = (preview, repo.config_revision)
+            return preview
 
     def confirm_rebind(
         self, repo_id: str, preview_token: str, task: TaskContext,
     ) -> ProjectRecord:
-        raise VersionControlError("REPOSITORY_ERROR", "确认重新绑定将在 P6.3 阶段接入。")
+        if (
+            not isinstance(repo_id, str)
+            or not repo_id.strip()
+            or not isinstance(preview_token, str)
+            or not preview_token.strip()
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "缺少有效的重新绑定确认令牌。")
+
+        with self._lock:
+            self.rebind_confirm_calls.append((repo_id, preview_token))
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            pre_err = self.rebind_confirm_error_once.get(repo_id)
+            if pre_err is not None and pre_err.code in ("INVALID_ARGUMENT", "REPOSITORY_BUSY"):
+                self.rebind_confirm_error_once.pop(repo_id, None)
+                raise pre_err
+            if (
+                repo_id in self._scanning_repos
+                or repo_id in self._committing_repos
+                or repo_id in self._rebinding_repos
+            ):
+                raise VersionControlError(
+                    "REPOSITORY_BUSY", "该工程已有正在进行的任务，请稍后重试。"
+                )
+            latest = self._latest_rebind_previews.get(repo_id)
+            if (
+                latest is None
+                or latest[0].token != preview_token
+                or latest[0].kind != "rebind"
+                or latest[0].base_commit_id != repo.project.head_commit_id
+                or latest[1] != repo.config_revision
+            ):
+                raise VersionControlError(
+                    "STALE_PREVIEW", "重新绑定预览已过期，请重新扫描候选目录。"
+                )
+            preview, _rev = self._latest_rebind_previews.pop(repo_id)
+            self._rebinding_repos.add(repo_id)
+
+        try:
+            with self._lock:
+                post_err = (
+                    self.rebind_confirm_error_once.pop(repo_id, None)
+                    or self.rebind_confirm_error
+                )
+            if post_err is not None:
+                raise post_err
+
+            task.report_progress(
+                TaskProgress(phase="正在复验候选目录并更新绑定", completed=0, total=None, unit="files")
+            )
+            gate = self.rebind_confirm_gates.get(repo_id)
+            if gate is not None:
+                started, release = gate
+                started.set()
+                release.wait(timeout=5.0)
+            if task.is_cancelled():
+                raise VersionControlError("CANCELLED", "重新绑定已取消。")
+
+            pub_gate = self.rebind_publish_gates.get(repo_id)
+            if pub_gate is not None:
+                pub_started, pub_release = pub_gate
+                pub_started.set()
+                pub_release.wait(timeout=5.0)
+
+            norm_new = str(preview.root_path).replace("\\", "/").rstrip("/").lower()
+            with self._lock:
+                repo = self._repos.get(repo_id)
+                if repo is None:
+                    raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+                for other_id, other in self._repos.items():
+                    if other_id != repo_id:
+                        other_norm = (
+                            str(other.project.root_path).replace("\\", "/").rstrip("/").lower()
+                        )
+                        if other_norm == norm_new:
+                            raise VersionControlError(
+                                "ROOT_ALREADY_BOUND", "该目录已绑定给其他工程。"
+                            )
+                updated = replace(
+                    repo.project,
+                    root_path=preview.root_path,
+                    workspace_status="AVAILABLE",
+                )
+                repo.project = updated
+                self._latest_previews.pop(repo_id, None)
+                return updated
+        finally:
+            with self._lock:
+                self._rebinding_repos.discard(repo_id)
+
+    def _resolve_mock_fixture_for_path(self, relative_path: str) -> Path | None:
+        fixtures_dir = Path(__file__).resolve().parents[4] / "tests" / "fixtures"
+        suffix = Path(relative_path).suffix.lower()
+        if suffix in (".step", ".stp"):
+            candidate = fixtures_dir / "block.step"
+            return candidate if candidate.is_file() else None
+        if suffix == ".stl":
+            candidate = fixtures_dir / "test_sphere.stl"
+            return candidate if candidate.is_file() else None
+        return None
 
     def prepare_preview(
         self, repo_id: str, commit_id: str, relative_path: str, task: TaskContext,
     ) -> PreviewSource:
-        raise VersionControlError("PREVIEW_UNSUPPORTED", "历史 CAD 三维预览将在 P6.4 阶段接入。")
+        if (
+            not isinstance(repo_id, str)
+            or not repo_id.strip()
+            or not isinstance(commit_id, str)
+            or not commit_id.strip()
+            or not isinstance(relative_path, str)
+            or not relative_path.strip()
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "预览参数无效。")
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "预览准备已取消。")
+
+        key = (repo_id, commit_id, relative_path)
+        with self._lock:
+            self.prepare_preview_calls.append(key)
+            err = self.preview_error_once.pop(key, None) or self.preview_error
+            if err is not None:
+                raise err
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            snaps = repo.snapshots.get(commit_id)
+            if snaps is None:
+                raise VersionControlError(
+                    "COMMIT_NOT_FOUND", f"工程 {repo_id} 中未找到提交：{commit_id}"
+                )
+            if not any(sf.relative_path == relative_path for sf in snaps):
+                raise VersionControlError(
+                    "SNAPSHOT_FILE_NOT_FOUND", f"该提交快照中不存在文件：{relative_path}"
+                )
+
+        gate = self.preview_gates.get(key)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "预览准备已取消。")
+
+        suffix = Path(relative_path).suffix.lower()
+        if suffix not in (".step", ".stp", ".stl"):
+            raise VersionControlError(
+                "PREVIEW_UNSUPPORTED", f"当前 CAD 预览器不支持该格式：{suffix or '未知'}"
+            )
+
+        fixture = self.preview_fixture_by_key.get(key) or self._resolve_mock_fixture_for_path(
+            relative_path
+        )
+        if fixture is None or not fixture.is_file():
+            raise VersionControlError(
+                "STORAGE_ERROR", f"无法准备模拟预览样例文件：{relative_path}"
+            )
+
+        with self._lock:
+            if self._preview_tmp_dir is None:
+                self._preview_tmp_dir = Path(tempfile.mkdtemp(prefix="p6-mock-preview-"))
+            self._preview_seq += 1
+            preview_id = f"mock-preview-{self._preview_seq}"
+            temp_file = self._preview_tmp_dir / f"{preview_id}{suffix}"
+            shutil.copy2(fixture, temp_file)
+            self._active_previews[preview_id] = temp_file
+
+        return PreviewSource(
+            preview_id=preview_id,
+            repo_id=repo_id,
+            commit_id=commit_id,
+            relative_path=relative_path,
+            local_path=temp_file,
+        )
 
     def release_preview(self, preview_id: str) -> None:
-        return None
+        with self._lock:
+            self.released_preview_ids.append(preview_id)
+            path = self._active_previews.pop(preview_id, None)
+        if path is not None:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+
+    def verify_repository(self, repo_id: str, task: TaskContext) -> VerifyReport:
+        if not isinstance(repo_id, str) or not repo_id.strip():
+            raise VersionControlError("INVALID_ARGUMENT", "工程标识不能为空。")
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "完整性检查已取消。")
+
+        with self._lock:
+            self.verify_calls.append(repo_id)
+            err = self.verify_error_once.pop(repo_id, None) or self.verify_error
+            if err is not None:
+                raise err
+            if repo_id not in self._repos:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+
+        task.report_progress(
+            TaskProgress(phase="正在检查提交关系与快照引用", completed=0, total=None, unit="files")
+        )
+        gate = self.verify_gates.get(repo_id)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "完整性检查已取消。")
+
+        with self._lock:
+            issues = self.verify_issues.get(repo_id, ())
+        return VerifyReport(repo_id=repo_id, issues=tuple(issues))
 
     def compare_versions(
         self, repo_id: str, base_commit_id: str, target_commit_id: str, task: TaskContext,
@@ -1195,7 +1509,4 @@ class MockVersionControlService:
         target_dir: Path,
         task: TaskContext,
     ) -> ExportResult:
-        raise VersionControlError("REPOSITORY_ERROR", "历史文件提取将在 P6.3 阶段接入。")
-
-    def verify_repository(self, repo_id: str, task: TaskContext) -> VerifyReport:
-        raise VersionControlError("REPOSITORY_ERROR", "完整性检查将在 P6.3 阶段接入。")
+        raise VersionControlError("REPOSITORY_ERROR", "历史文件提取将在后续阶段接入。")

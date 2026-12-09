@@ -231,7 +231,7 @@ def test_history_tree_order_expand_collapse_groups_and_preview_placeholder(
         assert tree.group_names_for_commit("eng-c3") == ["删除"]
         assert tree.file_paths_for_commit("eng-c3") == ["Parts/ConnectingRod.stl"]
 
-        # Simulate clicking a deleted file -> preview placeholder shows parent version source V2
+        # Simulate clicking a deleted file -> live historical preview shows parent version source V2
         tree.file_selected.emit(
             "repo-engine",
             "eng-c2",
@@ -240,9 +240,10 @@ def test_history_tree_order_expand_collapse_groups_and_preview_placeholder(
             "DELETED",
         )
         preview = workspace.project_page.preview_panel
-        assert preview.state == "selected"
+        _pump_until(lambda: preview.state == "showing")
         assert preview.selected_path == "Parts/ConnectingRod.stl"
         assert preview.source_version_label == "来源 V2"
+        assert preview.has_model() is True
     finally:
         _shutdown_workspace(workspace)
 

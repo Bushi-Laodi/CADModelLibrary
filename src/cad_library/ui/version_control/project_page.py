@@ -24,7 +24,9 @@ class ProjectVersionPage(QWidget):
     refresh_requested = pyqtSignal(str)  # repo_id
     file_types_requested = pyqtSignal(str)  # repo_id
     scan_requested = pyqtSignal(str)  # repo_id
+    rebind_requested = pyqtSignal(str)  # repo_id
     compare_requested = pyqtSignal(str)  # repo_id
+    verify_requested = pyqtSignal(str)  # repo_id
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     snapshot_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
@@ -121,7 +123,8 @@ class ProjectVersionPage(QWidget):
         self._rebind_btn = QPushButton("重新绑定", self)
         self._rebind_btn.setObjectName("P6NavButton")
         self._rebind_btn.setEnabled(False)
-        self._rebind_btn.setToolTip("工程目录重新绑定将在 P6.3 阶段接入")
+        self._rebind_btn.setToolTip("选择新的本地目录并重新绑定当前工程")
+        self._rebind_btn.clicked.connect(self._on_rebind_clicked)
         actions_row.addWidget(self._rebind_btn)
 
         self._compare_btn = QPushButton("比较版本", self)
@@ -134,7 +137,8 @@ class ProjectVersionPage(QWidget):
         self._verify_btn = QPushButton("完整性检查", self)
         self._verify_btn.setObjectName("P6NavButton")
         self._verify_btn.setEnabled(False)
-        self._verify_btn.setToolTip("仓库完整性检查将在 P6.3 阶段接入")
+        self._verify_btn.setToolTip("检查当前仓库的提交、快照与对象完整性")
+        self._verify_btn.clicked.connect(self._on_verify_clicked)
         actions_row.addWidget(self._verify_btn)
 
         actions_row.addStretch(1)
@@ -203,6 +207,14 @@ class ProjectVersionPage(QWidget):
         return self._compare_btn.isEnabled()
 
     @property
+    def is_rebind_enabled(self) -> bool:
+        return self._rebind_btn.isEnabled()
+
+    @property
+    def is_verify_enabled(self) -> bool:
+        return self._verify_btn.isEnabled()
+
+    @property
     def commits(self) -> list[CommitRecord]:
         return list(self._commits)
 
@@ -218,26 +230,38 @@ class ProjectVersionPage(QWidget):
         if self._repo_id is not None and self._project is not None and not self._repo_busy:
             self.scan_requested.emit(self._repo_id)
 
+    def _on_rebind_clicked(self) -> None:
+        if self._repo_id is not None and self._project is not None and not self._repo_busy:
+            self.rebind_requested.emit(self._repo_id)
+
     def _on_compare_clicked(self) -> None:
         if self._repo_id is not None and len(self._commits) >= 2:
             self.compare_requested.emit(self._repo_id)
 
+    def _on_verify_clicked(self) -> None:
+        if self._repo_id is not None and self._project is not None:
+            self.verify_requested.emit(self._repo_id)
+
     def set_repo_busy(self, busy: bool) -> None:
-        """Disable same-repo scan and file-type entry points while an operation runs."""
+        """Disable same-repo write/scan entry points while an operation runs."""
         self._repo_busy = busy
         can_act = self._project is not None and not busy
         self._scan_btn.setEnabled(can_act)
         self._types_btn.setEnabled(can_act)
+        self._rebind_btn.setEnabled(can_act)
+        self._verify_btn.setEnabled(self._project is not None)
 
     def _on_file_selected(
         self,
-        _repo_id: str,
-        _source_commit_id: str,
+        repo_id: str,
+        source_commit_id: str,
         version_label: str,
         relative_path: str,
         status: str,
     ) -> None:
-        self._preview_panel.show_file_selection(relative_path, version_label, status)
+        self._preview_panel.load_historical_file(
+            repo_id, source_commit_id, relative_path, version_label, status
+        )
 
     def show_loading(self, repo_id: str) -> None:
         self._repo_id = repo_id
@@ -252,7 +276,9 @@ class ProjectVersionPage(QWidget):
         self._commits = []
         self._scan_btn.setEnabled(False)
         self._types_btn.setEnabled(False)
+        self._rebind_btn.setEnabled(False)
         self._compare_btn.setEnabled(False)
+        self._verify_btn.setEnabled(False)
         self._compare_btn.setToolTip("至少需要两个版本才能进行比较")
         self._preview_panel.clear()
         self._history_tree.show_loading()
