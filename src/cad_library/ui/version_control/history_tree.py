@@ -47,6 +47,7 @@ class _CommitCard(QFrame):
 
     expand_toggled = pyqtSignal(str, bool)  # (commit_id, expanded)
     retry_clicked = pyqtSignal(str)  # commit_id
+    snapshot_clicked = pyqtSignal(str, int)  # (commit_id, version_number)
     file_clicked = pyqtSignal(str, str, str, str)
     # (source_commit_id, version_label, relative_path, status)
 
@@ -247,19 +248,24 @@ class _CommitCard(QFrame):
                 self._trees.append(tree)
                 self._body_layout.addWidget(tree)
 
-        # Per-commit deferred action row (matches mockup layout; P6.3 implements actions)
+        # Per-commit action row: snapshot browser enabled in P6.3; export deferred.
         actions = QHBoxLayout()
         actions.setSpacing(8)
         snapshot_btn = QPushButton("浏览完整快照", self._body)
         snapshot_btn.setObjectName("P6NavButton")
-        snapshot_btn.setEnabled(False)
-        snapshot_btn.setToolTip("完整快照浏览将在 P6.3 阶段接入")
+        snapshot_btn.setEnabled(True)
+        snapshot_btn.setToolTip("查看此版本的全部受管文件")
+        snapshot_btn.clicked.connect(
+            lambda: self.snapshot_clicked.emit(
+                self._commit.commit_id, self._commit.version_number
+            )
+        )
         actions.addWidget(snapshot_btn)
 
         export_btn = QPushButton("导出此版本", self._body)
         export_btn.setObjectName("P6NavButton")
         export_btn.setEnabled(False)
-        export_btn.setToolTip("历史版本导出将在 P6.3 阶段接入")
+        export_btn.setToolTip("历史版本导出将在后续阶段接入")
         actions.addWidget(export_btn)
         actions.addStretch(1)
 
@@ -360,6 +366,7 @@ class HistoryTreeWidget(QWidget):
 
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
+    snapshot_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
     file_selected = pyqtSignal(str, str, str, str, str)
     # (repo_id, source_commit_id, version_label, relative_path, status)
 
@@ -473,6 +480,7 @@ class HistoryTreeWidget(QWidget):
             card = _CommitCard(commit, self._content)
             card.expand_toggled.connect(self._on_card_expand_toggled)
             card.retry_clicked.connect(self._on_card_retry_clicked)
+            card.snapshot_clicked.connect(self._on_card_snapshot_clicked)
             card.file_clicked.connect(self._on_card_file_clicked)
             self._cards[commit.commit_id] = card
             self._ordered_commit_ids.append(commit.commit_id)
@@ -490,6 +498,10 @@ class HistoryTreeWidget(QWidget):
     def _on_card_retry_clicked(self, commit_id: str) -> None:
         if self._repo_id is not None:
             self.commit_retry_requested.emit(self._repo_id, commit_id)
+
+    def _on_card_snapshot_clicked(self, commit_id: str, version_number: int) -> None:
+        if self._repo_id is not None:
+            self.snapshot_requested.emit(self._repo_id, commit_id, version_number)
 
     def _on_card_file_clicked(
         self,
@@ -542,6 +554,13 @@ class HistoryTreeWidget(QWidget):
     def retry_commit(self, commit_id: str) -> None:
         if self._repo_id is not None and commit_id in self._cards:
             self.commit_retry_requested.emit(self._repo_id, commit_id)
+
+    def request_snapshot(self, commit_id: str) -> None:
+        card = self._cards.get(commit_id)
+        if self._repo_id is not None and card is not None:
+            self.snapshot_requested.emit(
+                self._repo_id, commit_id, card.commit.version_number
+            )
 
     def commit_state(self, commit_id: str) -> CommitCardState | None:
         card = self._cards.get(commit_id)

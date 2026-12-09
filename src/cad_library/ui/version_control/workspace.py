@@ -25,6 +25,7 @@ from cad_library.ui.version_control.dialogs import (
     FileTypesDialog,
     RegisterProjectDialog,
     ScanChangesDialog,
+    SnapshotDialog,
 )
 from cad_library.ui.version_control.project_list import ProjectListPage
 from cad_library.ui.version_control.project_page import ProjectVersionPage
@@ -75,6 +76,12 @@ class VersionControlWorkspace(QWidget):
         self._register_dialog: RegisterProjectDialog | None = None
         self._file_types_dialog: FileTypesDialog | None = None
         self._scan_dialog: ScanChangesDialog | None = None
+        self._closing_scan_dialogs: set[ScanChangesDialog] = set()
+        self._snapshot_dialog: SnapshotDialog | None = None
+        self._pending_commit_notice: str | None = None
+        self._pending_commit_project_ok: bool = False
+        self._pending_commit_history_ok: bool = False
+        self._pending_commit_refresh_error: str | None = None
         self._unattached_shutdown_emitted: bool = False
 
         self._build_ui()
@@ -167,11 +174,12 @@ class VersionControlWorkspace(QWidget):
         self._project_list_page.refresh_requested.connect(self.refresh_projects)
         self._project_list_page.new_project_requested.connect(self.open_register_dialog)
 
-        self._project_page.refresh_requested.connect(self.open_project)
+        self._project_page.refresh_requested.connect(self._on_project_refresh_requested)
         self._project_page.file_types_requested.connect(self.open_file_types_dialog)
         self._project_page.scan_requested.connect(self.open_scan_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
+        self._project_page.snapshot_requested.connect(self.open_snapshot_dialog)
 
         if self._controller is None:
             return
@@ -193,6 +201,7 @@ class VersionControlWorkspace(QWidget):
 
         self._controller.register_succeeded.connect(self._on_register_succeeded)
         self._controller.file_types_updated.connect(self._on_file_types_updated)
+        self._controller.commit_succeeded.connect(self._on_commit_succeeded)
         self._controller.repo_busy_changed.connect(self._on_repo_busy_changed)
 
         self._controller.shutdown_finished.connect(self.shutdown_finished)
@@ -239,7 +248,9 @@ class VersionControlWorkspace(QWidget):
         self._unavailable_reason = normalized
         self._initial_load_started = True
         self._current_view = "unavailable"
+        self._pending_commit_notice = None
         self._dismiss_scan_dialog()
+        self._dismiss_snapshot_dialog()
         if self._register_dialog is not None:
             self._register_dialog.trigger_cancel()
         if self._file_types_dialog is not None:
@@ -269,15 +280,21 @@ class VersionControlWorkspace(QWidget):
             return
         if keep_repo_id is not None and self._scan_dialog.repo_id == keep_repo_id:
             return
-        if self._scan_dialog.active_task_id is not None:
-            self._scan_dialog.trigger_cancel()
-        else:
-            self._scan_dialog.close()
+        old_dialog = self._scan_dialog
+        self._scan_dialog = None
+        self._closing_scan_dialogs.add(old_dialog)
+        old_dialog.cancel_and_close()
+
+    def _dismiss_snapshot_dialog(self) -> None:
+        if self._snapshot_dialog is not None:
+            self._snapshot_dialog.close()
 
     def show_project_list(self) -> None:
         if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog()
+        self._dismiss_snapshot_dialog()
+        self._pending_commit_notice = None
         self._current_view = "list"
         self._controller.leave_project()
         self._back_btn.hide()
@@ -289,12 +306,25 @@ class VersionControlWorkspace(QWidget):
         if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog(keep_repo_id=repo_id)
+        self._dismiss_snapshot_dialog()
+        self._pending_commit_notice = None
         self._current_view = "project"
         self._back_btn.show()
         self._project_crumb.setText("› 正在加载...")
         self._project_crumb.show()
         self._stack.setCurrentWidget(self._project_page)
         self._controller.open_project(repo_id)
+
+    def _on_project_refresh_requested(self, repo_id: str) -> None:
+        if self.is_unavailable or self._controller is None:
+            return
+        if self._controller.active_repo_id == repo_id:
+            self._pending_commit_refresh_error = None
+            self._pending_commit_project_ok = False
+            self._pending_commit_history_ok = False
+            self._controller.refresh_active_project(repo_id)
+        else:
+            self.open_project(repo_id)
 
     def open_register_dialog(
         self,
@@ -381,13 +411,58 @@ class VersionControlWorkspace(QWidget):
         dialog = ScanChangesDialog(
             self._controller, project.repo_id, project.name, parent=self
         )
-        dialog.finished.connect(self._on_scan_dialog_closed)
+        dialog.finished.connect(
+            lambda _res, dlg=dialog: self._on_scan_dialog_closed(dlg)
+        )
         self._scan_dialog = dialog
         dialog.show()
         return dialog
 
-    def _on_scan_dialog_closed(self, _result: int) -> None:
-        self._scan_dialog = None
+    def _on_scan_dialog_closed(self, dialog: ScanChangesDialog) -> None:
+        if self._scan_dialog is dialog:
+            self._scan_dialog = None
+        self._closing_scan_dialogs.discard(dialog)
+
+    def open_snapshot_dialog(
+        self, repo_id: str, commit_id: str, version_number: int
+    ) -> SnapshotDialog | None:
+        """Open the read-only full snapshot file list dialog for ``(repo_id, commit_id)``."""
+        if self.is_unavailable or self._controller is None:
+            return None
+        if self._snapshot_dialog is not None:
+            self._snapshot_dialog.close()
+        dialog = SnapshotDialog(
+            self._controller, repo_id, commit_id, version_number, parent=self
+        )
+        dialog.finished.connect(self._on_snapshot_dialog_closed)
+        self._snapshot_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_snapshot_dialog_closed(self, _result: int) -> None:
+        self._snapshot_dialog = None
+
+    def _on_commit_succeeded(
+        self,
+        _task_id: int,
+        repo_id: str,
+        commit: CommitRecord,
+        origin_still_active: bool,
+    ) -> None:
+        self.refresh_projects()
+        if (
+            origin_still_active
+            and self._current_view == "project"
+            and self._controller is not None
+            and self._controller.active_repo_id == repo_id
+            and not self._controller.is_closing
+        ):
+            self._pending_commit_notice = f"V{commit.version_number} 已提交"
+            self._pending_commit_project_ok = False
+            self._pending_commit_history_ok = False
+            self._pending_commit_refresh_error = None
+            self._footer_label.setText(self._pending_commit_notice)
+            self._controller.refresh_active_project(repo_id)
 
     def _on_repo_busy_changed(self, repo_id: str, is_busy: bool) -> None:
         if self._controller.active_repo_id == repo_id:
@@ -398,6 +473,9 @@ class VersionControlWorkspace(QWidget):
             self._register_dialog.trigger_cancel()
         if self._scan_dialog is not None:
             self._scan_dialog.trigger_cancel()
+        for old_dialog in list(self._closing_scan_dialogs):
+            old_dialog.cancel_and_close()
+        self._dismiss_snapshot_dialog()
         if self._controller is None:
             if not self._unattached_shutdown_emitted:
                 self._unattached_shutdown_emitted = True
@@ -432,23 +510,66 @@ class VersionControlWorkspace(QWidget):
         if self._current_view == "project":
             self._footer_label.setText("正在加载工程详情与提交历史...")
 
+    @property
+    def footer_text(self) -> str:
+        return self._footer_label.text()
+
     def _on_project_loaded(self, project: ProjectRecord) -> None:
         self._project_page.set_project(project)
         self._project_crumb.setText(f"› {project.name}")
         status_note = "" if project.workspace_status == "AVAILABLE" else " · 工程目录不可用"
-        self._footer_label.setText(
-            f"{project.name} · 当前版本 V{project.version_number}{status_note}"
-        )
+        if self._pending_commit_notice:
+            self._pending_commit_project_ok = True
+            if self._pending_commit_refresh_error is not None:
+                self._footer_label.setText(
+                    f"{self._pending_commit_notice} · {self._pending_commit_refresh_error}"
+                )
+            else:
+                self._footer_label.setText(
+                    f"{self._pending_commit_notice} · {project.name} · 当前版本 V{project.version_number}{status_note}"
+                )
+                if self._pending_commit_history_ok:
+                    self._pending_commit_notice = None
+        else:
+            self._footer_label.setText(
+                f"{project.name} · 当前版本 V{project.version_number}{status_note}"
+            )
 
     def _on_project_failed(self, _repo_id: str, message: str) -> None:
         self._project_page.show_project_error(message)
-        self._footer_label.setText(f"工程加载失败：{message}")
+        if self._pending_commit_notice:
+            self._pending_commit_refresh_error = f"刷新失败：{message}"
+            self._footer_label.setText(
+                f"{self._pending_commit_notice} · {self._pending_commit_refresh_error}"
+            )
+        else:
+            self._footer_label.setText(f"工程加载失败：{message}")
 
     def _on_history_loaded(self, repo_id: str, commits: list[CommitRecord]) -> None:
         self._project_page.set_history(repo_id, commits)
+        if self._pending_commit_notice:
+            self._pending_commit_history_ok = True
+            if (
+                self._pending_commit_project_ok
+                and self._pending_commit_refresh_error is None
+                and self._project_page.project is not None
+            ):
+                project = self._project_page.project
+                status_note = (
+                    "" if project.workspace_status == "AVAILABLE" else " · 工程目录不可用"
+                )
+                self._footer_label.setText(
+                    f"{self._pending_commit_notice} · {project.name} · 当前版本 V{project.version_number}{status_note}"
+                )
+                self._pending_commit_notice = None
 
     def _on_history_failed(self, _repo_id: str, message: str) -> None:
         self._project_page.show_history_error(message)
+        if self._pending_commit_notice:
+            self._pending_commit_refresh_error = f"历史刷新失败：{message}"
+            self._footer_label.setText(
+                f"{self._pending_commit_notice} · {self._pending_commit_refresh_error}"
+            )
 
     def _on_commit_expand_requested(self, repo_id: str, commit_id: str) -> None:
         self._controller.load_commit_detail(repo_id, commit_id, force=False)

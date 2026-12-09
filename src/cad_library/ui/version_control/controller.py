@@ -24,6 +24,7 @@ from cad_library.contracts import (
     CommitRecord,
     FileType,
     ProjectRecord,
+    SnapshotFile,
     TaskProgress,
     VersionControlPort,
 )
@@ -269,6 +270,19 @@ class VersionControlController(QObject):
     scan_succeeded = pyqtSignal(int, str, object)  # (task_id, repo_id, ChangePreview)
     scan_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, error_code, message)
     scan_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+    scan_settled = pyqtSignal(int, str)  # (task_id, repo_id) emitted when stale scan ends
+
+    # P6.3 signals
+    commit_started = pyqtSignal(int, str)  # (task_id, repo_id)
+    commit_progress = pyqtSignal(int, object)  # (task_id, TaskProgress)
+    commit_succeeded = pyqtSignal(int, str, object, bool)
+    # (task_id, repo_id, CommitRecord, origin_still_active)
+    commit_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, error_code, message)
+    commit_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+
+    snapshot_loading = pyqtSignal(str, str)  # (repo_id, commit_id)
+    snapshot_loaded = pyqtSignal(str, str, object)  # (repo_id, commit_id, tuple[SnapshotFile, ...])
+    snapshot_failed = pyqtSignal(str, str, str)  # (repo_id, commit_id, message)
 
     repo_busy_changed = pyqtSignal(str, bool)  # (repo_id, is_busy)
     task_cancelling = pyqtSignal(int)  # task_id
@@ -289,8 +303,10 @@ class VersionControlController(QObject):
         self._project_seq: int = 0
         self._config_generations: dict[str, int] = {}
         self._active_scan_task_id: int | None = None
+        self._active_commit_task_id: int | None = None
         self._active_register_task_id: int | None = None
-        self._repo_busy_ops: dict[str, str] = {}  # repo_id -> "scan" | "config"
+        self._snapshot_seq: int = 0
+        self._repo_busy_ops: dict[str, str] = {}  # repo_id -> "scan" | "config" | "commit"
         self._file_types_cache: tuple[FileType, ...] | None = None
 
         self._detail_cache: dict[tuple[str, str], CommitDetail] = {}
@@ -459,7 +475,9 @@ class VersionControlController(QObject):
         self._page_gen += 1
         self._active_repo_id = repo_id
         self._project_seq += 1
+        self._snapshot_seq += 1
         self._active_scan_task_id = None
+        self._active_commit_task_id = None
         seq = self._project_seq
         self._detail_in_flight.clear()
 
@@ -477,12 +495,38 @@ class VersionControlController(QObject):
             (seq, repo_id),
         )
 
+    def refresh_active_project(self, repo_id: str) -> None:
+        """Read-only refresh of project metadata and history for the active project.
+
+        Invalidates older in-flight reads without changing ``page_generation``
+        and never triggers any write operation.
+        """
+        if self._is_closing or self._is_shutdown:
+            return
+        if repo_id != self._active_repo_id:
+            return
+        self._project_seq += 1
+        seq = self._project_seq
+        self._detail_in_flight.clear()
+        self._submit(
+            "get_project",
+            lambda rid=repo_id: self._service.get_project(rid),
+            (seq, repo_id),
+        )
+        self._submit(
+            "get_history",
+            lambda rid=repo_id: self._service.get_history(rid),
+            (seq, repo_id),
+        )
+
     def leave_project(self) -> None:
         """Leave the active project page and invalidate in-flight project/scan views."""
         self._page_gen += 1
         self._active_repo_id = None
         self._project_seq += 1
+        self._snapshot_seq += 1
         self._active_scan_task_id = None
+        self._active_commit_task_id = None
         self._detail_in_flight.clear()
 
     def load_commit_detail(
@@ -510,6 +554,26 @@ class VersionControlController(QObject):
             lambda rid=repo_id, cid=commit_id: self._service.get_commit_detail(rid, cid),
             (seq, repo_id, commit_id),
         )
+
+    def load_snapshot_files(self, repo_id: str, commit_id: str) -> int | None:
+        """Asynchronously load the full snapshot file list for ``(repo_id, commit_id)``."""
+        if self._is_closing or self._is_shutdown:
+            return None
+        if repo_id != self._active_repo_id:
+            return None
+
+        self._snapshot_seq += 1
+        snap_seq = self._snapshot_seq
+        self.snapshot_loading.emit(repo_id, commit_id)
+        submitted = self._submit(
+            "get_snapshot_files",
+            lambda rid=repo_id, cid=commit_id: self._service.get_snapshot_files(rid, cid),
+            (snap_seq, repo_id, commit_id),
+        )
+        if submitted is None:
+            self.snapshot_failed.emit(repo_id, commit_id, "无法提交快照读取任务。")
+            return None
+        return submitted
 
     def register_project(
         self,
@@ -622,6 +686,50 @@ class VersionControlController(QObject):
             return None
         return task_id
 
+    def commit_version(
+        self, repo_id: str, preview_token: str, message: str
+    ) -> int | None:
+        """Start asynchronous commit for ``repo_id`` and return its ``task_id``."""
+        if self._is_closing or self._is_shutdown:
+            return None
+        if repo_id in self._repo_busy_ops:
+            return None
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        page_gen = self._page_gen
+        config_gen = self._config_generations.get(repo_id, 0)
+        context = (task_id, page_gen, repo_id, config_gen)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("commit_version", context),
+        )
+        self._active_commit_task_id = task_id
+        self._mark_repo_busy(repo_id, "commit")
+        self.commit_started.emit(task_id, repo_id)
+
+        submitted = self._submit(
+            "commit_version",
+            lambda rid=repo_id, tok=preview_token, msg=message, wt=worker_task: (
+                self._service.commit(rid, tok, msg, wt)
+            ),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            self._active_commit_task_id = None
+            self._clear_repo_busy(repo_id, "commit")
+            self.commit_failed.emit(task_id, repo_id, "REPOSITORY_ERROR", "无法启动提交任务。")
+            return None
+        return task_id
+
     # ------------------------------------------------------------ Progress & result handlers
 
     def _on_job_progress(
@@ -652,6 +760,18 @@ class VersionControlController(QObject):
                 ):
                     return
                 self.scan_progress.emit(task_id, progress)
+                return
+
+            if kind == "commit_version":
+                ctx_task_id, page_gen, repo_id, config_gen = context
+                if (
+                    ctx_task_id != self._active_commit_task_id
+                    or page_gen != self._page_gen
+                    or repo_id != self._active_repo_id
+                    or config_gen != self._config_generations.get(repo_id, 0)
+                ):
+                    return
+                self.commit_progress.emit(task_id, progress)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -706,6 +826,7 @@ class VersionControlController(QObject):
                     or repo_id != self._active_repo_id
                     or config_gen != self._config_generations.get(repo_id, 0)
                 ):
+                    self.scan_settled.emit(task_id, repo_id)
                     return
                 if error is not None:
                     if isinstance(error, VersionControlError) and error.code == "CANCELLED":
@@ -720,6 +841,42 @@ class VersionControlController(QObject):
                 else:
                     preview: ChangePreview = result
                     self.scan_succeeded.emit(task_id, repo_id, preview)
+                return
+
+            if kind == "commit_version":
+                task_id, page_gen, repo_id, config_gen = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_commit_task_id == task_id:
+                    self._active_commit_task_id = None
+                self._clear_repo_busy(repo_id, "commit")
+                if self._is_closing or self._is_shutdown:
+                    return
+                origin_still_active = (
+                    page_gen == self._page_gen
+                    and repo_id == self._active_repo_id
+                    and config_gen == self._config_generations.get(repo_id, 0)
+                )
+                if error is not None:
+                    # Always settle the originating commit dialog (by task_id) so a
+                    # switched-away dialog never hangs in "committing"/"cancelling".
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.commit_cancelled.emit(task_id, repo_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.commit_failed.emit(task_id, repo_id, code, format_vc_error(error))
+                else:
+                    commit: CommitRecord = result
+                    # Invalidate any stale cached details/reads for this repository.
+                    for key in [k for k in self._detail_cache if k[0] == repo_id]:
+                        self._detail_cache.pop(key, None)
+                    if self._active_repo_id == repo_id:
+                        self._project_seq += 1
+                    self.commit_succeeded.emit(task_id, repo_id, commit, origin_still_active)
                 return
 
             if kind == "update_file_types":
@@ -795,6 +952,17 @@ class VersionControlController(QObject):
                     detail: CommitDetail = result
                     self._detail_cache[(repo_id, commit_id)] = detail
                     self.commit_detail_loaded.emit(repo_id, commit_id, detail)
+                return
+
+            if kind == "get_snapshot_files":
+                snap_seq, repo_id, commit_id = context
+                if snap_seq != self._snapshot_seq or repo_id != self._active_repo_id:
+                    return
+                if error is not None:
+                    self.snapshot_failed.emit(repo_id, commit_id, format_vc_error(error))
+                else:
+                    files: tuple[SnapshotFile, ...] = tuple(result)
+                    self.snapshot_loaded.emit(repo_id, commit_id, files)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -813,7 +981,9 @@ class VersionControlController(QObject):
         self._project_seq += 1
         self._active_repo_id = None
         self._active_scan_task_id = None
+        self._active_commit_task_id = None
         self._active_register_task_id = None
+        self._snapshot_seq += 1
         self._detail_in_flight.clear()
         self._repo_busy_ops.clear()
 

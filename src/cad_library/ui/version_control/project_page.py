@@ -26,6 +26,7 @@ class ProjectVersionPage(QWidget):
     scan_requested = pyqtSignal(str)  # repo_id
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
+    snapshot_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -148,6 +149,7 @@ class ProjectVersionPage(QWidget):
         self._history_tree = HistoryTreeWidget(self._splitter)
         self._history_tree.commit_expand_requested.connect(self.commit_expand_requested)
         self._history_tree.commit_retry_requested.connect(self.commit_retry_requested)
+        self._history_tree.snapshot_requested.connect(self.snapshot_requested)
         self._history_tree.file_selected.connect(self._on_file_selected)
 
         self._preview_panel = VersionControlPreviewPanel(self._splitter)
@@ -179,6 +181,17 @@ class ProjectVersionPage(QWidget):
     @property
     def is_offline_banner_visible(self) -> bool:
         return not self._offline_banner.isHidden()
+
+    @property
+    def is_project_error_visible(self) -> bool:
+        return not self._error_row.isHidden()
+
+    @property
+    def project_error_text(self) -> str:
+        return self._error_label.text()
+
+    def trigger_refresh_retry(self) -> None:
+        self._on_refresh_clicked()
 
     def _on_refresh_clicked(self) -> None:
         if self._repo_id is not None:
