@@ -545,6 +545,15 @@ class MockVersionControlService:
         self.compare_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.compare_calls: list[tuple[str, str, str]] = []
 
+        # P6.5 deterministic hooks
+        self.export_error: VersionControlError | None = None
+        self.export_error_once: dict[str, VersionControlError] = {}
+        self.export_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.export_publish_gates: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.export_progress_steps: list[TaskProgress] | None = None
+        self.export_calls: list[tuple[str, str, Path]] = []
+        self.exported_targets: set[str] = set()
+
     def set_removal_reason(
         self, repo_id: str, commit_id: str, relative_path: str, reason: RemovalReason
     ) -> None:
@@ -1103,7 +1112,80 @@ class MockVersionControlService:
     def export_version(
         self, repo_id: str, commit_id: str, target_dir: Path, task: TaskContext,
     ) -> ExportResult:
-        raise VersionControlError("REPOSITORY_ERROR", "历史版本导出将在 P6.3 阶段接入。")
+        if (
+            not isinstance(repo_id, str)
+            or not repo_id.strip()
+            or not isinstance(commit_id, str)
+            or not commit_id.strip()
+            or not isinstance(target_dir, Path)
+            or not target_dir.is_absolute()
+            or not target_dir.name.strip()
+        ):
+            raise VersionControlError("INVALID_ARGUMENT", "导出参数无效，请检查目标目录。")
+
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "导出已取消。")
+
+        norm_target = str(target_dir).replace("\\", "/").rstrip("/").lower()
+        with self._lock:
+            self.export_calls.append((repo_id, commit_id, target_dir))
+            err = self.export_error_once.pop(repo_id, None) or self.export_error
+            if err is not None:
+                raise err
+            repo = self._repos.get(repo_id)
+            if repo is None:
+                raise VersionControlError("PROJECT_NOT_FOUND", f"未找到工程仓库：{repo_id}")
+            if commit_id not in repo.snapshots:
+                raise VersionControlError(
+                    "COMMIT_NOT_FOUND", f"工程 {repo_id} 中未找到提交：{commit_id}"
+                )
+            if norm_target in self.exported_targets or target_dir.exists():
+                raise VersionControlError(
+                    "EXPORT_CONFLICT", "目标目录已存在，请修改新目录名或选择其他位置。"
+                )
+            snap_files = repo.snapshots[commit_id]
+
+        steps = self.export_progress_steps
+        if steps is None:
+            total = len(snap_files)
+            steps = [
+                TaskProgress(phase="正在校验目标与历史快照", completed=0, total=None, unit="files"),
+                TaskProgress(phase="正在导出历史文件", completed=total, total=total, unit="files"),
+            ]
+
+        for step in steps:
+            if task.is_cancelled():
+                raise VersionControlError("CANCELLED", "导出已取消。")
+            task.report_progress(step)
+
+        gate = self.export_gates.get(repo_id)
+        if gate is not None:
+            started, release = gate
+            started.set()
+            release.wait(timeout=5.0)
+
+        if task.is_cancelled():
+            raise VersionControlError("CANCELLED", "导出已取消。")
+
+        pub_gate = self.export_publish_gates.get(repo_id)
+        if pub_gate is not None:
+            pub_started, pub_release = pub_gate
+            pub_started.set()
+            pub_release.wait(timeout=5.0)
+
+        with self._lock:
+            if norm_target in self.exported_targets or target_dir.exists():
+                raise VersionControlError(
+                    "EXPORT_CONFLICT", "目标目录已被占用，请修改新目录名或选择其他位置。"
+                )
+            self.exported_targets.add(norm_target)
+
+        bytes_written = sum(sf.size_bytes for sf in snap_files)
+        return ExportResult(
+            target_dir=target_dir,
+            file_count=len(snap_files),
+            bytes_written=bytes_written,
+        )
 
     def export_files(
         self,
