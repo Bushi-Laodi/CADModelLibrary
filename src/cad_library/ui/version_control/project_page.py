@@ -24,6 +24,7 @@ class ProjectVersionPage(QWidget):
     refresh_requested = pyqtSignal(str)  # repo_id
     file_types_requested = pyqtSignal(str)  # repo_id
     scan_requested = pyqtSignal(str)  # repo_id
+    compare_requested = pyqtSignal(str)  # repo_id
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     snapshot_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
@@ -33,6 +34,7 @@ class ProjectVersionPage(QWidget):
         self._project: ProjectRecord | None = None
         self._repo_id: str | None = None
         self._repo_busy: bool = False
+        self._commits: list[CommitRecord] = []
 
         self._build_ui()
 
@@ -124,7 +126,8 @@ class ProjectVersionPage(QWidget):
         self._compare_btn = QPushButton("比较版本", self)
         self._compare_btn.setObjectName("P6NavButton")
         self._compare_btn.setEnabled(False)
-        self._compare_btn.setToolTip("版本比较将在 P6.3 阶段接入")
+        self._compare_btn.setToolTip("至少需要两个版本才能进行比较")
+        self._compare_btn.clicked.connect(self._on_compare_clicked)
         actions_row.addWidget(self._compare_btn)
 
         self._verify_btn = QPushButton("完整性检查", self)
@@ -193,6 +196,14 @@ class ProjectVersionPage(QWidget):
     def trigger_refresh_retry(self) -> None:
         self._on_refresh_clicked()
 
+    @property
+    def is_compare_enabled(self) -> bool:
+        return self._compare_btn.isEnabled()
+
+    @property
+    def commits(self) -> list[CommitRecord]:
+        return list(self._commits)
+
     def _on_refresh_clicked(self) -> None:
         if self._repo_id is not None:
             self.refresh_requested.emit(self._repo_id)
@@ -204,6 +215,10 @@ class ProjectVersionPage(QWidget):
     def _on_scan_clicked(self) -> None:
         if self._repo_id is not None and self._project is not None and not self._repo_busy:
             self.scan_requested.emit(self._repo_id)
+
+    def _on_compare_clicked(self) -> None:
+        if self._repo_id is not None and len(self._commits) >= 2:
+            self.compare_requested.emit(self._repo_id)
 
     def set_repo_busy(self, busy: bool) -> None:
         """Disable same-repo scan and file-type entry points while an operation runs."""
@@ -232,8 +247,11 @@ class ProjectVersionPage(QWidget):
         self._offline_banner.hide()
         self._error_row.hide()
         self._repo_busy = False
+        self._commits = []
         self._scan_btn.setEnabled(False)
         self._types_btn.setEnabled(False)
+        self._compare_btn.setEnabled(False)
+        self._compare_btn.setToolTip("至少需要两个版本才能进行比较")
         self._preview_panel.clear()
         self._history_tree.show_loading()
 
@@ -271,9 +289,20 @@ class ProjectVersionPage(QWidget):
         self._error_row.show()
 
     def set_history(self, repo_id: str, commits: list[CommitRecord]) -> None:
-        self._history_tree.set_commits(repo_id, commits)
+        self._commits = sorted(commits, key=lambda c: c.version_number, reverse=True)
+        can_compare = len(self._commits) >= 2
+        self._compare_btn.setEnabled(can_compare)
+        self._compare_btn.setToolTip(
+            "比较任意两个历史版本的文件变化"
+            if can_compare
+            else "至少需要两个版本才能进行比较"
+        )
+        self._history_tree.set_commits(repo_id, self._commits)
 
     def show_history_error(self, message: str) -> None:
+        self._commits = []
+        self._compare_btn.setEnabled(False)
+        self._compare_btn.setToolTip("至少需要两个版本才能进行比较")
         self._history_tree.show_error(message, on_retry=self._on_refresh_clicked)
 
     def set_commit_loading(self, commit_id: str) -> None:

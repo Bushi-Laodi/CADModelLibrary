@@ -284,6 +284,13 @@ class VersionControlController(QObject):
     snapshot_loaded = pyqtSignal(str, str, object)  # (repo_id, commit_id, tuple[SnapshotFile, ...])
     snapshot_failed = pyqtSignal(str, str, str)  # (repo_id, commit_id, message)
 
+    # P6.4 signals
+    compare_started = pyqtSignal(int, str)  # (task_id, repo_id)
+    compare_succeeded = pyqtSignal(int, str, str, str, object)
+    # (task_id, repo_id, base_commit_id, target_commit_id, tuple[FileChange, ...])
+    compare_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, error_code, message)
+    compare_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+
     repo_busy_changed = pyqtSignal(str, bool)  # (repo_id, is_busy)
     task_cancelling = pyqtSignal(int)  # task_id
 
@@ -304,8 +311,10 @@ class VersionControlController(QObject):
         self._config_generations: dict[str, int] = {}
         self._active_scan_task_id: int | None = None
         self._active_commit_task_id: int | None = None
+        self._active_compare_task_id: int | None = None
         self._active_register_task_id: int | None = None
         self._snapshot_seq: int = 0
+        self._compare_seq: int = 0
         self._repo_busy_ops: dict[str, str] = {}  # repo_id -> "scan" | "config" | "commit"
         self._file_types_cache: tuple[FileType, ...] | None = None
 
@@ -476,8 +485,12 @@ class VersionControlController(QObject):
         self._active_repo_id = repo_id
         self._project_seq += 1
         self._snapshot_seq += 1
+        self._compare_seq += 1
         self._active_scan_task_id = None
         self._active_commit_task_id = None
+        if self._active_compare_task_id is not None:
+            self.cancel_task(self._active_compare_task_id)
+            self._active_compare_task_id = None
         seq = self._project_seq
         self._detail_in_flight.clear()
 
@@ -525,8 +538,12 @@ class VersionControlController(QObject):
         self._active_repo_id = None
         self._project_seq += 1
         self._snapshot_seq += 1
+        self._compare_seq += 1
         self._active_scan_task_id = None
         self._active_commit_task_id = None
+        if self._active_compare_task_id is not None:
+            self.cancel_task(self._active_compare_task_id)
+            self._active_compare_task_id = None
         self._detail_in_flight.clear()
 
     def load_commit_detail(
@@ -574,6 +591,53 @@ class VersionControlController(QObject):
             self.snapshot_failed.emit(repo_id, commit_id, "无法提交快照读取任务。")
             return None
         return submitted
+
+    def compare_versions(
+        self, repo_id: str, base_commit_id: str, target_commit_id: str
+    ) -> int | None:
+        """Asynchronously compare two commits of ``repo_id`` (read-only)."""
+        if self._is_closing or self._is_shutdown:
+            return None
+        if repo_id != self._active_repo_id:
+            return None
+
+        if self._active_compare_task_id is not None:
+            self.cancel_task(self._active_compare_task_id)
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        self._compare_seq += 1
+        cmp_seq = self._compare_seq
+        page_gen = self._page_gen
+        context = (task_id, cmp_seq, page_gen, repo_id, base_commit_id, target_commit_id)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("compare_versions", context),
+        )
+        self._active_compare_task_id = task_id
+        self.compare_started.emit(task_id, repo_id)
+
+        submitted = self._submit(
+            "compare_versions",
+            lambda rid=repo_id, b=base_commit_id, t=target_commit_id, wt=worker_task: (
+                self._service.compare_versions(rid, b, t, wt)
+            ),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            if self._active_compare_task_id == task_id:
+                self._active_compare_task_id = None
+            self.compare_failed.emit(task_id, repo_id, "REPOSITORY_ERROR", "无法启动版本比较任务。")
+            return None
+        return task_id
 
     def register_project(
         self,
@@ -963,6 +1027,36 @@ class VersionControlController(QObject):
                 else:
                     files: tuple[SnapshotFile, ...] = tuple(result)
                     self.snapshot_loaded.emit(repo_id, commit_id, files)
+                return
+
+            if kind == "compare_versions":
+                task_id, cmp_seq, page_gen, repo_id, base_id, target_id = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_compare_task_id == task_id:
+                    self._active_compare_task_id = None
+                if (
+                    self._is_closing
+                    or self._is_shutdown
+                    or cmp_seq != self._compare_seq
+                    or page_gen != self._page_gen
+                    or repo_id != self._active_repo_id
+                ):
+                    return
+                if error is not None:
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.compare_cancelled.emit(task_id, repo_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.compare_failed.emit(task_id, repo_id, code, format_vc_error(error))
+                else:
+                    self.compare_succeeded.emit(
+                        task_id, repo_id, base_id, target_id, tuple(result)
+                    )
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -982,8 +1076,10 @@ class VersionControlController(QObject):
         self._active_repo_id = None
         self._active_scan_task_id = None
         self._active_commit_task_id = None
+        self._active_compare_task_id = None
         self._active_register_task_id = None
         self._snapshot_seq += 1
+        self._compare_seq += 1
         self._detail_in_flight.clear()
         self._repo_busy_ops.clear()
 

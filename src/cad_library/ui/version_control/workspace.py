@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, VersionControlPort
 from cad_library.ui.version_control.controller import VersionControlController
 from cad_library.ui.version_control.dialogs import (
+    CompareVersionsDialog,
     FileTypesDialog,
     RegisterProjectDialog,
     ScanChangesDialog,
@@ -78,6 +79,7 @@ class VersionControlWorkspace(QWidget):
         self._scan_dialog: ScanChangesDialog | None = None
         self._closing_scan_dialogs: set[ScanChangesDialog] = set()
         self._snapshot_dialog: SnapshotDialog | None = None
+        self._compare_dialog: CompareVersionsDialog | None = None
         self._pending_commit_notice: str | None = None
         self._pending_commit_project_ok: bool = False
         self._pending_commit_history_ok: bool = False
@@ -177,6 +179,7 @@ class VersionControlWorkspace(QWidget):
         self._project_page.refresh_requested.connect(self._on_project_refresh_requested)
         self._project_page.file_types_requested.connect(self.open_file_types_dialog)
         self._project_page.scan_requested.connect(self.open_scan_dialog)
+        self._project_page.compare_requested.connect(self.open_compare_dialog)
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
         self._project_page.snapshot_requested.connect(self.open_snapshot_dialog)
@@ -251,6 +254,7 @@ class VersionControlWorkspace(QWidget):
         self._pending_commit_notice = None
         self._dismiss_scan_dialog()
         self._dismiss_snapshot_dialog()
+        self._dismiss_compare_dialog()
         if self._register_dialog is not None:
             self._register_dialog.trigger_cancel()
         if self._file_types_dialog is not None:
@@ -289,11 +293,16 @@ class VersionControlWorkspace(QWidget):
         if self._snapshot_dialog is not None:
             self._snapshot_dialog.close()
 
+    def _dismiss_compare_dialog(self) -> None:
+        if self._compare_dialog is not None:
+            self._compare_dialog.close()
+
     def show_project_list(self) -> None:
         if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog()
         self._dismiss_snapshot_dialog()
+        self._dismiss_compare_dialog()
         self._pending_commit_notice = None
         self._current_view = "list"
         self._controller.leave_project()
@@ -307,6 +316,7 @@ class VersionControlWorkspace(QWidget):
             return
         self._dismiss_scan_dialog(keep_repo_id=repo_id)
         self._dismiss_snapshot_dialog()
+        self._dismiss_compare_dialog()
         self._pending_commit_notice = None
         self._current_view = "project"
         self._back_btn.show()
@@ -442,6 +452,36 @@ class VersionControlWorkspace(QWidget):
     def _on_snapshot_dialog_closed(self, _result: int) -> None:
         self._snapshot_dialog = None
 
+    def open_compare_dialog(
+        self, _repo_id: str | None = None
+    ) -> CompareVersionsDialog | None:
+        """Open the read-only version comparison dialog for the active project."""
+        if self.is_unavailable or self._controller is None:
+            return None
+        repo_id = self._controller.active_repo_id
+        commits = self._project_page.commits
+        if repo_id is None or len(commits) < 2:
+            return None
+        if self._compare_dialog is not None and self._compare_dialog.isVisible():
+            self._compare_dialog.raise_()
+            self._compare_dialog.activateWindow()
+            return self._compare_dialog
+        project_name = (
+            self._project_page.project.name
+            if self._project_page.project is not None
+            else repo_id
+        )
+        dialog = CompareVersionsDialog(
+            self._controller, repo_id, project_name, commits, parent=self
+        )
+        dialog.finished.connect(self._on_compare_dialog_closed)
+        self._compare_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_compare_dialog_closed(self, _result: int) -> None:
+        self._compare_dialog = None
+
     def _on_commit_succeeded(
         self,
         _task_id: int,
@@ -476,6 +516,7 @@ class VersionControlWorkspace(QWidget):
         for old_dialog in list(self._closing_scan_dialogs):
             old_dialog.cancel_and_close()
         self._dismiss_snapshot_dialog()
+        self._dismiss_compare_dialog()
         if self._controller is None:
             if not self._unattached_shutdown_emitted:
                 self._unattached_shutdown_emitted = True
