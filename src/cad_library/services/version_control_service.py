@@ -330,10 +330,40 @@ class VersionControlService:
     def release_preview(self, preview_id: str) -> None:
         raise NotImplementedError("P6.2 尚未开放历史文件预览。")
 
+    @_display_errors
     def compare_versions(
         self, repo_id: str, base_commit_id: str, target_commit_id: str, task: TaskContext,
     ) -> tuple[FileChange, ...]:
-        raise NotImplementedError("P6.2 尚未开放历史版本比较。")
+        if any(
+            not isinstance(value, str) or not value.strip() or "\0" in value
+            for value in (repo_id, base_commit_id, target_commit_id)
+        ) or base_commit_id == target_commit_id:
+            raise VersionControlError("INVALID_ARGUMENT", "请选择同一工程的两个不同历史版本。")
+
+        check_cancelled(task)
+        with self._database.connect() as db:
+            projects = Projects(db)
+            projects.binding(repo_id)
+            check_cancelled(task)
+            base = projects.snapshot(repo_id, base_commit_id)
+            check_cancelled(task)
+            target = projects.snapshot(repo_id, target_commit_id)
+        check_cancelled(task)
+
+        before = {file.relative_path: file for file in base}
+        after = {file.relative_path: file for file in target}
+        changes: list[FileChange] = []
+        for path in sorted(before.keys() | after.keys()):
+            check_cancelled(task)
+            old, new = before.get(path), after.get(path)
+            if old is None:
+                changes.append(FileChange(path, "ADDED", None, new, None))
+            elif new is None:
+                changes.append(FileChange(path, "DELETED", old, None, None))
+            elif old.sha256 != new.sha256:
+                changes.append(FileChange(path, "MODIFIED", old, new, None))
+        check_cancelled(task)
+        return tuple(changes)
 
     def export_version(self, repo_id: str, commit_id: str, target_dir: Path, task: TaskContext) -> ExportResult:
         raise NotImplementedError("P6.2 尚未开放历史版本导出。")
