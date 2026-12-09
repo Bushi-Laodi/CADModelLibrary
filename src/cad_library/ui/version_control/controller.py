@@ -27,6 +27,7 @@ from cad_library.contracts import (
     ProjectRecord,
     SnapshotFile,
     TaskProgress,
+    VerifyReport,
     VersionControlPort,
 )
 from cad_library.exceptions import CadLibraryError, VersionControlError
@@ -300,6 +301,23 @@ class VersionControlController(QObject):
     # (task_id, repo_id, commit_id, error_code, message)
     export_cancelled = pyqtSignal(int, str, str)  # (task_id, repo_id, commit_id)
 
+    # P6.6 signals
+    rebind_preview_progress = pyqtSignal(int, object)  # (task_id, TaskProgress)
+    rebind_preview_succeeded = pyqtSignal(int, str, object)  # (task_id, repo_id, ChangePreview)
+    rebind_preview_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, code, message)
+    rebind_preview_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+
+    rebind_confirm_progress = pyqtSignal(int, object)  # (task_id, TaskProgress)
+    rebind_confirm_succeeded = pyqtSignal(int, str, object, bool)
+    # (task_id, repo_id, ProjectRecord, origin_still_active)
+    rebind_confirm_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, code, message)
+    rebind_confirm_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+
+    verify_progress = pyqtSignal(int, object)  # (task_id, TaskProgress)
+    verify_succeeded = pyqtSignal(int, str, object)  # (task_id, repo_id, VerifyReport)
+    verify_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, code, message)
+    verify_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
+
     repo_busy_changed = pyqtSignal(str, bool)  # (repo_id, is_busy)
     task_cancelling = pyqtSignal(int)  # task_id
 
@@ -322,6 +340,8 @@ class VersionControlController(QObject):
         self._active_commit_task_id: int | None = None
         self._active_compare_task_id: int | None = None
         self._active_export_task_id: int | None = None
+        self._active_rebind_task_id: int | None = None
+        self._active_verify_task_id: int | None = None
         self._active_register_task_id: int | None = None
         self._snapshot_seq: int = 0
         self._compare_seq: int = 0
@@ -690,6 +710,122 @@ class VersionControlController(QObject):
             return None
         return task_id
 
+    def preview_rebind(self, repo_id: str, new_root_path: Path) -> int | None:
+        """Asynchronously scan candidate directory for rebinding ``repo_id``."""
+        if self._is_closing or self._is_shutdown:
+            return None
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        context = (task_id, repo_id)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("preview_rebind", context),
+        )
+        self._active_rebind_task_id = task_id
+        submitted = self._submit(
+            "preview_rebind",
+            lambda rid=repo_id, rp=new_root_path, wt=worker_task: (
+                self._service.preview_rebind(rid, rp, wt)
+            ),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            if self._active_rebind_task_id == task_id:
+                self._active_rebind_task_id = None
+            self.rebind_preview_failed.emit(
+                task_id, repo_id, "REPOSITORY_ERROR", "无法启动候选目录扫描任务。"
+            )
+            return None
+        return task_id
+
+    def confirm_rebind(self, repo_id: str, preview_token: str) -> int | None:
+        """Asynchronously confirm rebinding ``repo_id`` (mutually exclusive per repo)."""
+        if self._is_closing or self._is_shutdown:
+            return None
+        if repo_id in self._repo_busy_ops:
+            return None
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        page_gen = self._page_gen
+        context = (task_id, page_gen, repo_id)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("confirm_rebind", context),
+        )
+        self._active_rebind_task_id = task_id
+        self._mark_repo_busy(repo_id, "rebind")
+
+        submitted = self._submit(
+            "confirm_rebind",
+            lambda rid=repo_id, tok=preview_token, wt=worker_task: (
+                self._service.confirm_rebind(rid, tok, wt)
+            ),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            if self._active_rebind_task_id == task_id:
+                self._active_rebind_task_id = None
+            self._clear_repo_busy(repo_id, "rebind")
+            self.rebind_confirm_failed.emit(
+                task_id, repo_id, "REPOSITORY_ERROR", "无法启动重新绑定确认任务。"
+            )
+            return None
+        return task_id
+
+    def verify_repository(self, repo_id: str) -> int | None:
+        """Asynchronously run read-only repository integrity verification."""
+        if self._is_closing or self._is_shutdown:
+            return None
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        context = (task_id, repo_id)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("verify_repository", context),
+        )
+        self._active_verify_task_id = task_id
+
+        submitted = self._submit(
+            "verify_repository",
+            lambda rid=repo_id, wt=worker_task: self._service.verify_repository(rid, wt),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            if self._active_verify_task_id == task_id:
+                self._active_verify_task_id = None
+            self.verify_failed.emit(
+                task_id, repo_id, "REPOSITORY_ERROR", "无法启动完整性检查任务。"
+            )
+            return None
+        return task_id
+
     def register_project(
         self,
         name: str,
@@ -894,6 +1030,27 @@ class VersionControlController(QObject):
                 if ctx_task_id != self._active_export_task_id:
                     return
                 self.export_progress.emit(task_id, progress)
+                return
+
+            if kind == "preview_rebind":
+                ctx_task_id, _repo_id = context
+                if ctx_task_id != self._active_rebind_task_id:
+                    return
+                self.rebind_preview_progress.emit(task_id, progress)
+                return
+
+            if kind == "confirm_rebind":
+                ctx_task_id, _page_gen, _repo_id = context
+                if ctx_task_id != self._active_rebind_task_id:
+                    return
+                self.rebind_confirm_progress.emit(task_id, progress)
+                return
+
+            if kind == "verify_repository":
+                ctx_task_id, _repo_id = context
+                if ctx_task_id != self._active_verify_task_id:
+                    return
+                self.verify_progress.emit(task_id, progress)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -1140,6 +1297,88 @@ class VersionControlController(QObject):
                 else:
                     export_res: ExportResult = result
                     self.export_succeeded.emit(task_id, repo_id, commit_id, export_res)
+                return
+
+            if kind == "preview_rebind":
+                task_id, repo_id = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_rebind_task_id == task_id:
+                    self._active_rebind_task_id = None
+                if self._is_closing or self._is_shutdown:
+                    return
+                if error is not None:
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.rebind_preview_cancelled.emit(task_id, repo_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.rebind_preview_failed.emit(
+                            task_id, repo_id, code, format_vc_error(error)
+                        )
+                else:
+                    rebind_preview: ChangePreview = result
+                    self.rebind_preview_succeeded.emit(task_id, repo_id, rebind_preview)
+                return
+
+            if kind == "confirm_rebind":
+                task_id, page_gen, repo_id = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_rebind_task_id == task_id:
+                    self._active_rebind_task_id = None
+                self._clear_repo_busy(repo_id, "rebind")
+                if self._is_closing or self._is_shutdown:
+                    return
+                origin_still_active = (
+                    page_gen == self._page_gen and repo_id == self._active_repo_id
+                )
+                if error is not None:
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.rebind_confirm_cancelled.emit(task_id, repo_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.rebind_confirm_failed.emit(
+                            task_id, repo_id, code, format_vc_error(error)
+                        )
+                else:
+                    updated_proj: ProjectRecord = result
+                    self._config_generations[repo_id] = (
+                        self._config_generations.get(repo_id, 0) + 1
+                    )
+                    self.rebind_confirm_succeeded.emit(
+                        task_id, repo_id, updated_proj, origin_still_active
+                    )
+                return
+
+            if kind == "verify_repository":
+                task_id, repo_id = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_verify_task_id == task_id:
+                    self._active_verify_task_id = None
+                if self._is_closing or self._is_shutdown:
+                    return
+                if error is not None:
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.verify_cancelled.emit(task_id, repo_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.verify_failed.emit(task_id, repo_id, code, format_vc_error(error))
+                else:
+                    report: VerifyReport = result
+                    self.verify_succeeded.emit(task_id, repo_id, report)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -1161,6 +1400,8 @@ class VersionControlController(QObject):
         self._active_commit_task_id = None
         self._active_compare_task_id = None
         self._active_export_task_id = None
+        self._active_rebind_task_id = None
+        self._active_verify_task_id = None
         self._active_register_task_id = None
         self._snapshot_seq += 1
         self._compare_seq += 1
