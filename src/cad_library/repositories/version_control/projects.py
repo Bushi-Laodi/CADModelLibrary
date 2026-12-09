@@ -32,8 +32,21 @@ class Projects:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._db = connection
 
-    def bound(self, root_key: str) -> bool:
-        return self._db.execute("SELECT 1 FROM projects WHERE root_key = ?", (root_key,)).fetchone() is not None
+    def bound(self, root_key: str, *, excluding: str | None = None) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM projects WHERE root_key = ? AND repo_id IS NOT ?", (root_key, excluding),
+        ).fetchone() is not None
+
+    def rebind(self, expected: Binding, path: Path, root_key: str, now: str) -> Binding:
+        if self.binding(expected.repo_id) != expected:
+            raise VersionControlError("STALE_PREVIEW", "工程绑定、版本或文件类型已变化，请重新预览。")
+        if self.bound(root_key, excluding=expected.repo_id):
+            raise VersionControlError("ROOT_ALREADY_BOUND", "该目录已绑定其他工程。")
+        self._db.execute(
+            "UPDATE projects SET root_path = ?, root_key = ?, updated_at = ? WHERE repo_id = ?",
+            (str(path), root_key, now, expected.repo_id),
+        )
+        return self.binding(expected.repo_id)
 
     def binding(self, repo_id: str) -> Binding:
         row = self._db.execute("SELECT * FROM projects WHERE repo_id = ?", (repo_id,)).fetchone()
@@ -83,6 +96,27 @@ class Projects:
         if len(files) != commit.file_count:
             raise VersionControlError("REPOSITORY_CORRUPT", "版本的快照文件数量不一致。")
         return files
+
+    def inspection(
+        self, repo_id: str,
+    ) -> tuple[str | None, tuple[CommitRecord, ...], tuple[tuple[str, str, str, int | None], ...]]:
+        """Load raw relationships so corrupt references can be reported as findings."""
+        project = self._db.execute(
+            "SELECT head_commit_id FROM projects WHERE repo_id = ?", (repo_id,),
+        ).fetchone()
+        if project is None:
+            raise VersionControlError("PROJECT_NOT_FOUND", "找不到指定工程。")
+        commits = tuple(_record(row) for row in self._db.execute(
+            "SELECT * FROM commits WHERE repo_id = ? ORDER BY version_number DESC", (repo_id,),
+        ))
+        rows = self._db.execute(
+            """SELECT s.commit_id, s.relative_path, s.sha256, o.size_bytes FROM snapshot_files AS s
+               LEFT JOIN objects AS o ON o.repo_id = s.repo_id AND o.sha256 = s.sha256
+               WHERE s.repo_id = ? ORDER BY s.commit_id, s.relative_path""",
+            (repo_id,),
+        )
+        references = tuple((row[0], row[1], row[2], row[3]) for row in rows)
+        return project[0], commits, references
 
     def removals(self, repo_id: str, commit_id: str) -> dict[str, str]:
         return dict(self._db.execute(

@@ -13,11 +13,14 @@ from uuid import uuid4
 from cad_library.config import VersionControlConfig
 from cad_library.contracts import (
     ChangePreview, ChangeSummary, CommitDetail, CommitRecord, ExportResult, FileChange, FileType,
-    PreviewSource, ProjectRecord, RemovalReason, SnapshotFile, TaskContext, VerifyReport, WorkspaceStatus,
+    PreviewSource, ProjectRecord, RemovalReason, SnapshotFile, TaskContext, TaskProgress, VerifyReport, WorkspaceStatus,
 )
 from cad_library.core.storage.version_control.exporter import export_snapshot
 from cad_library.core.storage.version_control.hashing import check_cancelled
-from cad_library.core.storage.version_control.paths import require_separate_workspace
+from cad_library.core.storage.version_control.integrity import verify_history
+from cad_library.core.storage.version_control.object_store import ObjectStore
+from cad_library.core.storage.version_control.paths import relative_path as checked_relative_path, require_separate_workspace
+from cad_library.core.storage.version_control.preview_store import PreviewStore
 from cad_library.core.storage.version_control.workspace import hold_root, read_workspace
 from cad_library.exceptions import VersionControlError
 from cad_library.repositories.version_control.database import VersionControlDatabase
@@ -61,6 +64,7 @@ class _PreviewBasis:
     binding: Binding
     preview: ChangePreview
     snapshot: tuple[SnapshotFile, ...]
+    candidate_key: str | None = None
 
 
 @dataclass
@@ -71,9 +75,10 @@ class _RepositoryWork:
     preview: _PreviewBasis | None = None
 
     @contextmanager
-    def occupy(self, operation: Literal["scan", "configuration", "commit"]) -> Iterator[None]:
+    def occupy(self, operation: Literal["scan", "configuration", "commit", "rebind"]) -> Iterator[None]:
+        exclusive = {"commit", "rebind"}
         with self.guard:
-            if operation in self.active or "commit" in self.active or (operation == "commit" and self.active):
+            if operation in self.active or exclusive & self.active or (operation in exclusive and self.active):
                 raise VersionControlError("REPOSITORY_BUSY", "该工程已有冲突任务，请稍后重试。")
             self.active.add(operation)
         try:
@@ -132,6 +137,7 @@ class VersionControlService:
         self._config = config
         self._database = database
         self._registration = VersionRegistration(config, database)
+        self._previews = PreviewStore(config)
         self._registration_slot = Condition()
         self._registering: set[str] = set()
         self._repo_guard = Lock()
@@ -152,7 +158,11 @@ class VersionControlService:
                 if isinstance(failure, VersionControlError):
                     raise failure
                 raise VersionControlError("STORAGE_ERROR", "无法完成工程版本库的恢复清理。") from failure
-            yield service
+            service._previews.recover()
+            try:
+                yield service
+            finally:
+                service._previews.close()
 
     @contextmanager
     def _root_slot(self, key: str, task: TaskContext) -> Iterator[None]:
@@ -207,6 +217,11 @@ class VersionControlService:
 
     @_display_errors
     def scan_changes(self, repo_id: str, task: TaskContext) -> ChangePreview:
+        return self._scan_preview(repo_id, task)
+
+    def _scan_preview(
+        self, repo_id: str, task: TaskContext, candidate: Path | None = None,
+    ) -> ChangePreview:
         work = self._work(repo_id)
         with work.occupy("scan"):
             check_cancelled(task)
@@ -215,21 +230,27 @@ class VersionControlService:
                 binding = projects.binding(repo_id)
                 base = projects.snapshot(repo_id, binding.head.commit_id)
             enabled = _extensions(binding.types)
-            with hold_root(binding.root_path, binding.root_key) as (handle, _):
-                current = read_workspace(binding.root_path, handle, enabled, task)
+            root = binding.root_path if candidate is None else candidate
+            expected_key = binding.root_key if candidate is None else None
+            with hold_root(root, expected_key) as (handle, root_key):
+                if candidate is not None:
+                    self._validate_candidate(binding, candidate, root_key)
+                current = read_workspace(root, handle, enabled, task)
                 summary, files = _changes(base, current, enabled, task)
                 with work.configuration:
                     with self._database.connect() as db:
-                        latest = Projects(db).binding(repo_id)
-                    if (latest.root_path, latest.root_key, latest.head.commit_id, latest.revision) != (
-                        binding.root_path, binding.root_key, binding.head.commit_id, binding.revision,
-                    ):
+                        projects = Projects(db)
+                        latest = projects.binding(repo_id)
+                        if candidate is not None and projects.bound(root_key, excluding=repo_id):
+                            raise VersionControlError("ROOT_ALREADY_BOUND", "该目录已绑定其他工程。")
+                    if latest != binding:
                         raise VersionControlError("SCAN_INCOMPLETE", "工程绑定、版本或文件类型已变化，请重新扫描。")
                     check_cancelled(task)
                     preview = ChangePreview(
-                        repo_id, binding.head.commit_id, binding.root_path, "commit", uuid4().hex, summary, files,
+                        repo_id, binding.head.commit_id, root,
+                        "commit" if candidate is None else "rebind", uuid4().hex, summary, files,
                     )
-                    work.preview = _PreviewBasis(binding, preview, current)
+                    work.preview = _PreviewBasis(binding, preview, current, None if candidate is None else root_key)
                     return preview
 
     @staticmethod
@@ -319,17 +340,66 @@ class VersionControlService:
                 binding, basis.preview, basis.snapshot, message.strip(), _extensions(binding.types), task,
             )
 
+    def _validate_candidate(self, binding: Binding, candidate: Path, root_key: str) -> None:
+        require_separate_workspace(candidate, self._config.data_root)
+        if root_key == binding.root_key and self._project(binding).workspace_status == "AVAILABLE":
+            raise VersionControlError("INVALID_ARGUMENT", "候选目录与当前绑定是同一实际目录。")
+
+    @_display_errors
     def preview_rebind(self, repo_id: str, new_root_path: Path, task: TaskContext) -> ChangePreview:
-        raise NotImplementedError("P6.2 尚未开放重新绑定。")
+        if not isinstance(new_root_path, Path):
+            raise VersionControlError("INVALID_ARGUMENT", "请选择候选工程目录。")
+        return self._scan_preview(repo_id, task, new_root_path)
 
+    @_display_errors
     def confirm_rebind(self, repo_id: str, preview_token: str, task: TaskContext) -> ProjectRecord:
-        raise NotImplementedError("P6.2 尚未开放重新绑定。")
+        self._registration.require_writable()
+        work = self._work(repo_id)
+        with work.occupy("rebind"):
+            check_cancelled(task)
+            with self._database.connect() as db:
+                binding = Projects(db).binding(repo_id)
+                basis = work.preview
+                if (
+                    basis is None or basis.preview.token != preview_token
+                    or basis.preview.kind != "rebind" or basis.binding != binding
+                    or basis.candidate_key is None
+                ):
+                    raise VersionControlError("STALE_PREVIEW", "重新绑定预览已过期，请重新扫描。")
+            work.preview = None
+            candidate = basis.preview.root_path
+            with hold_root(candidate) as (handle, root_key):
+                if root_key != basis.candidate_key:
+                    raise VersionControlError("STALE_PREVIEW", "候选目录的身份已变化，请重新预览。")
+                self._validate_candidate(binding, candidate, root_key)
+                current = read_workspace(candidate, handle, _extensions(binding.types), task)
+                if current != basis.snapshot:
+                    raise VersionControlError("STALE_PREVIEW", "候选目录的文件已变化，请重新预览。")
+                task.report_progress(TaskProgress("更新工程绑定", 0, None, "files"))
+                check_cancelled(task)
+                with self._database.transaction() as db:
+                    updated = Projects(db).rebind(binding, candidate, root_key, utc_now())
+            return self._project(updated)
 
+    @_display_errors
     def prepare_preview(self, repo_id: str, commit_id: str, relative_path: str, task: TaskContext) -> PreviewSource:
-        raise NotImplementedError("P6.2 尚未开放历史文件预览。")
+        if not isinstance(relative_path, str):
+            raise VersionControlError("INVALID_ARGUMENT", "请选择历史快照中的文件。")
+        checked_relative_path(relative_path)
+        check_cancelled(task)
+        with self._database.connect() as db:
+            projects = Projects(db)
+            projects.binding(repo_id)
+            entry = next(
+                (file for file in projects.snapshot(repo_id, commit_id) if file.relative_path == relative_path), None,
+            )
+        if entry is None:
+            raise VersionControlError("SNAPSHOT_FILE_NOT_FOUND", "该版本中没有指定文件。")
+        return self._previews.prepare(repo_id, commit_id, entry, task)
 
+    @_display_errors
     def release_preview(self, preview_id: str) -> None:
-        raise NotImplementedError("P6.2 尚未开放历史文件预览。")
+        self._previews.release(preview_id)
 
     @_display_errors
     def compare_versions(
@@ -381,5 +451,10 @@ class VersionControlService:
     ) -> ExportResult:
         raise NotImplementedError("P6.2 尚未开放历史文件导出。")
 
+    @_display_errors
     def verify_repository(self, repo_id: str, task: TaskContext) -> VerifyReport:
-        raise NotImplementedError("P6.2 尚未开放仓库完整性检查。")
+        check_cancelled(task)
+        with self._database.connect() as db:
+            head, commits, references = Projects(db).inspection(repo_id)
+        check_cancelled(task)
+        return verify_history(ObjectStore(self._config), repo_id, head, commits, references, task)
