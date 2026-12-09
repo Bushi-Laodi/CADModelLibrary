@@ -23,6 +23,7 @@ from cad_library.contracts import CommitDetail, CommitRecord, ProjectRecord, Ver
 from cad_library.ui.version_control.controller import VersionControlController
 from cad_library.ui.version_control.dialogs import (
     CompareVersionsDialog,
+    ExportVersionDialog,
     FileTypesDialog,
     RegisterProjectDialog,
     ScanChangesDialog,
@@ -80,6 +81,8 @@ class VersionControlWorkspace(QWidget):
         self._closing_scan_dialogs: set[ScanChangesDialog] = set()
         self._snapshot_dialog: SnapshotDialog | None = None
         self._compare_dialog: CompareVersionsDialog | None = None
+        self._export_dialog: ExportVersionDialog | None = None
+        self._closing_export_dialogs: set[ExportVersionDialog] = set()
         self._pending_commit_notice: str | None = None
         self._pending_commit_project_ok: bool = False
         self._pending_commit_history_ok: bool = False
@@ -183,6 +186,7 @@ class VersionControlWorkspace(QWidget):
         self._project_page.commit_expand_requested.connect(self._on_commit_expand_requested)
         self._project_page.commit_retry_requested.connect(self._on_commit_retry_requested)
         self._project_page.snapshot_requested.connect(self.open_snapshot_dialog)
+        self._project_page.export_requested.connect(self.open_export_dialog)
 
         if self._controller is None:
             return
@@ -255,6 +259,7 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_scan_dialog()
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
+        self._dismiss_export_dialog()
         if self._register_dialog is not None:
             self._register_dialog.trigger_cancel()
         if self._file_types_dialog is not None:
@@ -297,12 +302,21 @@ class VersionControlWorkspace(QWidget):
         if self._compare_dialog is not None:
             self._compare_dialog.close()
 
+    def _dismiss_export_dialog(self) -> None:
+        if self._export_dialog is None:
+            return
+        old_dialog = self._export_dialog
+        self._export_dialog = None
+        self._closing_export_dialogs.add(old_dialog)
+        old_dialog.cancel_and_close()
+
     def show_project_list(self) -> None:
         if self.is_unavailable or self._controller is None:
             return
         self._dismiss_scan_dialog()
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
+        self._dismiss_export_dialog()
         self._pending_commit_notice = None
         self._current_view = "list"
         self._controller.leave_project()
@@ -317,6 +331,7 @@ class VersionControlWorkspace(QWidget):
         self._dismiss_scan_dialog(keep_repo_id=repo_id)
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
+        self._dismiss_export_dialog()
         self._pending_commit_notice = None
         self._current_view = "project"
         self._back_btn.show()
@@ -482,6 +497,44 @@ class VersionControlWorkspace(QWidget):
     def _on_compare_dialog_closed(self, _result: int) -> None:
         self._compare_dialog = None
 
+    def open_export_dialog(
+        self,
+        repo_id: str,
+        commit_id: str,
+        version_number: int,
+        *,
+        directory_picker: Callable[[QWidget, str], str] | None = None,
+    ) -> ExportVersionDialog | None:
+        """Open the full-version export dialog for ``(repo_id, commit_id)``."""
+        if self.is_unavailable or self._controller is None:
+            return None
+        self._dismiss_export_dialog()
+        project_name = (
+            self._project_page.project.name
+            if self._project_page.project is not None
+            else repo_id
+        )
+        dialog = ExportVersionDialog(
+            self._controller,
+            repo_id,
+            project_name,
+            commit_id,
+            version_number,
+            directory_picker=directory_picker,
+            parent=self,
+        )
+        dialog.finished.connect(
+            lambda _res, dlg=dialog: self._on_export_dialog_closed(dlg)
+        )
+        self._export_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _on_export_dialog_closed(self, dialog: ExportVersionDialog) -> None:
+        if self._export_dialog is dialog:
+            self._export_dialog = None
+        self._closing_export_dialogs.discard(dialog)
+
     def _on_commit_succeeded(
         self,
         _task_id: int,
@@ -517,6 +570,9 @@ class VersionControlWorkspace(QWidget):
             old_dialog.cancel_and_close()
         self._dismiss_snapshot_dialog()
         self._dismiss_compare_dialog()
+        self._dismiss_export_dialog()
+        for old_export in list(self._closing_export_dialogs):
+            old_export.cancel_and_close()
         if self._controller is None:
             if not self._unattached_shutdown_emitted:
                 self._unattached_shutdown_emitted = True

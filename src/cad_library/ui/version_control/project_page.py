@@ -28,6 +28,7 @@ class ProjectVersionPage(QWidget):
     commit_expand_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     commit_retry_requested = pyqtSignal(str, str)  # (repo_id, commit_id)
     snapshot_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
+    export_requested = pyqtSignal(str, str, int)  # (repo_id, commit_id, version_number)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -153,6 +154,7 @@ class ProjectVersionPage(QWidget):
         self._history_tree.commit_expand_requested.connect(self.commit_expand_requested)
         self._history_tree.commit_retry_requested.connect(self.commit_retry_requested)
         self._history_tree.snapshot_requested.connect(self.snapshot_requested)
+        self._history_tree.export_requested.connect(self.export_requested)
         self._history_tree.file_selected.connect(self._on_file_selected)
 
         self._preview_panel = VersionControlPreviewPanel(self._splitter)

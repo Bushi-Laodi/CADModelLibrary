@@ -22,6 +22,7 @@ from cad_library.contracts import (
     ChangePreview,
     CommitDetail,
     CommitRecord,
+    ExportResult,
     FileType,
     ProjectRecord,
     SnapshotFile,
@@ -291,6 +292,14 @@ class VersionControlController(QObject):
     compare_failed = pyqtSignal(int, str, str, str)  # (task_id, repo_id, error_code, message)
     compare_cancelled = pyqtSignal(int, str)  # (task_id, repo_id)
 
+    # P6.5 signals
+    export_started = pyqtSignal(int, str, str)  # (task_id, repo_id, commit_id)
+    export_progress = pyqtSignal(int, object)  # (task_id, TaskProgress)
+    export_succeeded = pyqtSignal(int, str, str, object)  # (task_id, repo_id, commit_id, ExportResult)
+    export_failed = pyqtSignal(int, str, str, str, str)
+    # (task_id, repo_id, commit_id, error_code, message)
+    export_cancelled = pyqtSignal(int, str, str)  # (task_id, repo_id, commit_id)
+
     repo_busy_changed = pyqtSignal(str, bool)  # (repo_id, is_busy)
     task_cancelling = pyqtSignal(int)  # task_id
 
@@ -312,6 +321,7 @@ class VersionControlController(QObject):
         self._active_scan_task_id: int | None = None
         self._active_commit_task_id: int | None = None
         self._active_compare_task_id: int | None = None
+        self._active_export_task_id: int | None = None
         self._active_register_task_id: int | None = None
         self._snapshot_seq: int = 0
         self._compare_seq: int = 0
@@ -639,6 +649,47 @@ class VersionControlController(QObject):
             return None
         return task_id
 
+    def export_version(
+        self, repo_id: str, commit_id: str, target_dir: Path
+    ) -> int | None:
+        """Start asynchronous full-version export for ``(repo_id, commit_id)``."""
+        if self._is_closing or self._is_shutdown:
+            return None
+
+        with self._accounting_lock:
+            task_id = self._alloc_id_locked()
+            cancel_event = threading.Event()
+            self._task_cancel_events[task_id] = cancel_event
+
+        context = (task_id, repo_id, commit_id)
+        worker_task = WorkerTask(
+            task_id=task_id,
+            cancel_event=cancel_event,
+            emit_progress=self._make_progress_emitter("export_version", context),
+        )
+        self._active_export_task_id = task_id
+        self.export_started.emit(task_id, repo_id, commit_id)
+
+        submitted = self._submit(
+            "export_version",
+            lambda rid=repo_id, cid=commit_id, dst=target_dir, wt=worker_task: (
+                self._service.export_version(rid, cid, dst, wt)
+            ),
+            context,
+            job_id=task_id,
+            worker_task=worker_task,
+        )
+        if submitted is None:
+            with self._accounting_lock:
+                self._task_cancel_events.pop(task_id, None)
+            if self._active_export_task_id == task_id:
+                self._active_export_task_id = None
+            self.export_failed.emit(
+                task_id, repo_id, commit_id, "REPOSITORY_ERROR", "无法启动导出任务。"
+            )
+            return None
+        return task_id
+
     def register_project(
         self,
         name: str,
@@ -836,6 +887,13 @@ class VersionControlController(QObject):
                 ):
                     return
                 self.commit_progress.emit(task_id, progress)
+                return
+
+            if kind == "export_version":
+                ctx_task_id, _repo_id, _commit_id = context
+                if ctx_task_id != self._active_export_task_id:
+                    return
+                self.export_progress.emit(task_id, progress)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -1057,6 +1115,31 @@ class VersionControlController(QObject):
                     self.compare_succeeded.emit(
                         task_id, repo_id, base_id, target_id, tuple(result)
                     )
+                return
+
+            if kind == "export_version":
+                task_id, repo_id, commit_id = context
+                with self._accounting_lock:
+                    self._task_cancel_events.pop(task_id, None)
+                if self._active_export_task_id == task_id:
+                    self._active_export_task_id = None
+                if self._is_closing or self._is_shutdown:
+                    return
+                if error is not None:
+                    if isinstance(error, VersionControlError) and error.code == "CANCELLED":
+                        self.export_cancelled.emit(task_id, repo_id, commit_id)
+                    else:
+                        code = (
+                            error.code
+                            if isinstance(error, VersionControlError)
+                            else "REPOSITORY_ERROR"
+                        )
+                        self.export_failed.emit(
+                            task_id, repo_id, commit_id, code, format_vc_error(error)
+                        )
+                else:
+                    export_res: ExportResult = result
+                    self.export_succeeded.emit(task_id, repo_id, commit_id, export_res)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -1077,6 +1160,7 @@ class VersionControlController(QObject):
         self._active_scan_task_id = None
         self._active_commit_task_id = None
         self._active_compare_task_id = None
+        self._active_export_task_id = None
         self._active_register_task_id = None
         self._snapshot_seq += 1
         self._compare_seq += 1
