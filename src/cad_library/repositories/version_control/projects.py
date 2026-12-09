@@ -53,6 +53,11 @@ class Projects:
         ids = [row[0] for row in self._db.execute("SELECT repo_id FROM projects ORDER BY name, repo_id")]
         return [self.binding(repo_id) for repo_id in ids]
 
+    def bound_roots(self) -> tuple[tuple[Path, str], ...]:
+        return tuple((Path(row[0]), row[1]) for row in self._db.execute(
+            "SELECT root_path, root_key FROM projects"
+        ))
+
     def commit(self, repo_id: str, commit_id: str) -> CommitRecord:
         row = self._db.execute(
             "SELECT * FROM commits WHERE repo_id = ? AND commit_id = ?", (repo_id, commit_id),

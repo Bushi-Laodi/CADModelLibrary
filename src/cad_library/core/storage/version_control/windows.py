@@ -49,6 +49,13 @@ class _FileIdInfo(ct.Structure):
     _fields_ = [("volume_serial", ct.c_uint64), ("file_id", ct.c_ubyte * 16)]
 
 
+class _RenameInfo(ct.Structure):
+    _fields_ = [
+        ("flags", w.DWORD), ("root_directory", w.HANDLE),
+        ("name_length", w.DWORD), ("name", w.WCHAR * 1),
+    ]
+
+
 def require_ntfs(anchor: str) -> None:
     if os.name != "nt" or _drive_type(anchor) not in (2, 3):
         raise VersionControlError("UNSAFE_PATH", "A local NTFS volume is required.")
@@ -151,6 +158,19 @@ def delete_on_close(handle: int) -> None:
     """Mark the already verified file handle for deletion, without reopening its path."""
     dispose = w.BOOL(True)
     if not _set_info(handle, 4, ct.byref(dispose), ct.sizeof(dispose)):  # FileDispositionInfo
+        raise ct.WinError(ct.get_last_error())
+
+
+def rename_no_replace(handle: int, target: Path) -> None:
+    """Rename a verified, DELETE-capable handle without replacing the destination."""
+    name = str(target).encode("utf-16-le", errors="surrogatepass")
+    offset = _RenameInfo.name.offset
+    buffer = ct.create_string_buffer(max(ct.sizeof(_RenameInfo), offset + len(name) + 2))
+    info = _RenameInfo.from_buffer(buffer)
+    info.name_length = len(name)
+    # Zero-initialized flags mean ReplaceIfExists=False; target is absolute.
+    ct.memmove(ct.addressof(buffer) + offset, name, len(name))
+    if not _set_info(handle, 3, buffer, len(buffer)):  # FileRenameInfo
         raise ct.WinError(ct.get_last_error())
 
 

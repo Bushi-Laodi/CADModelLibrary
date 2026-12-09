@@ -15,6 +15,7 @@ from cad_library.contracts import (
     ChangePreview, ChangeSummary, CommitDetail, CommitRecord, ExportResult, FileChange, FileType,
     PreviewSource, ProjectRecord, RemovalReason, SnapshotFile, TaskContext, VerifyReport, WorkspaceStatus,
 )
+from cad_library.core.storage.version_control.exporter import export_snapshot
 from cad_library.core.storage.version_control.hashing import check_cancelled
 from cad_library.core.storage.version_control.paths import require_separate_workspace
 from cad_library.core.storage.version_control.workspace import hold_root, read_workspace
@@ -365,8 +366,15 @@ class VersionControlService:
         check_cancelled(task)
         return tuple(changes)
 
+    @_display_errors
     def export_version(self, repo_id: str, commit_id: str, target_dir: Path, task: TaskContext) -> ExportResult:
-        raise NotImplementedError("P6.2 尚未开放历史版本导出。")
+        check_cancelled(task)
+        with self._database.connect() as db:
+            projects = Projects(db)
+            projects.binding(repo_id)
+            snapshot = projects.snapshot(repo_id, commit_id)
+            bound_roots = projects.bound_roots()
+        return export_snapshot(self._config, repo_id, snapshot, bound_roots, target_dir, task)
 
     def export_files(
         self, repo_id: str, commit_id: str, relative_paths: Sequence[str], target_dir: Path, task: TaskContext,
