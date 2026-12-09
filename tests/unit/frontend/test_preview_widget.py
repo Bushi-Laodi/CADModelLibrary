@@ -274,3 +274,73 @@ def test_repeated_create_and_destroy_preview_widgets(qapp: QApplication) -> None
         widget.close()
         widget.deleteLater()
         qapp.processEvents()
+
+
+def test_finalize_hides_interactor_and_prevents_post_finalize_paint_or_context_recreation(
+    qapp: QApplication,
+) -> None:
+    """After Finalize, the hidden QVTK interactor must not repaint or recreate GL context."""
+    from PyQt6.QtCore import QEvent, QObject
+
+    class _PaintSpy(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.paint_count = 0
+
+        def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+            if event.type() == QEvent.Type.Paint:
+                self.paint_count += 1
+            return False
+
+    widget = ModelPreviewWidget(CadLoader())
+    interactor = widget._interactor
+    assert interactor is not None
+    render_window = interactor.GetRenderWindow()
+    assert render_window is not None
+
+    paint_spy = _PaintSpy()
+    render_starts = 0
+    observer_tag: int | None = None
+
+    def _on_render_start(_caller: Any, _event: str) -> None:
+        nonlocal render_starts
+        render_starts += 1
+
+    try:
+        widget.resize(260, 260)
+        widget.show()
+        qapp.processEvents()
+
+        _wait_for_signal(widget.load_finished, lambda: widget.load_model(FIXTURE_STL))
+        assert widget.has_model() is True
+        assert interactor.isVisible() is True
+
+        # Trigger async shutdown (same path used by MainWindow closing)
+        _wait_for_signal(widget.shutdown_finished, widget.begin_shutdown)
+
+        assert widget.state == "shutdown"
+        assert widget._interactor is None
+        assert interactor.isHidden() is True
+        assert interactor.isVisible() is False
+
+        # Watch for any late paint events or VTK renders after Finalize()
+        interactor.installEventFilter(paint_spy)
+        observer_tag = render_window.AddObserver("StartEvent", _on_render_start)
+
+        # Force widget & interactor updates while parent window is still shown
+        widget.resize(300, 300)
+        widget.update()
+        widget.repaint()
+        interactor.update()
+        qapp.processEvents()
+
+        assert paint_spy.paint_count == 0
+        assert render_starts == 0
+        assert render_window.GetGenericContext() is None
+    finally:
+        if observer_tag is not None:
+            render_window.RemoveObserver(observer_tag)
+        interactor.removeEventFilter(paint_spy)
+        widget.close()
+        widget.deleteLater()
+        qapp.processEvents()
