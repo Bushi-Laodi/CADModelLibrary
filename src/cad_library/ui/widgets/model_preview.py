@@ -353,6 +353,9 @@ class ModelPreviewWidget(QWidget):
             return
 
         self._is_shutdown = True
+        if self._interactor is not None:
+            self._interactor.hide()
+
         try:
             self._bridge.succeeded.disconnect(self._on_task_succeeded)
         except TypeError:
