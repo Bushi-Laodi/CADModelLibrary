@@ -374,6 +374,59 @@ def test_repository_classification_and_tag_lifecycle(
     assert service.resolve_model_path(record.id).read_bytes() == b"one"
 
 
+def test_category_service_rename_delete_preserves_model_files(
+    library: tuple[ModelService, Database, LibraryConfig], tmp_path: Path,
+) -> None:
+    service, _, _ = library
+    category = service.create_category("Original")
+    record = service.import_model(
+        write_source(tmp_path, "one.stl", b"one"),
+        ModelMetadata("One", category_id=category.id, tags=("retained",)),
+    )
+    thumbnail_source = write_png(tmp_path / "thumbnail.png", "blue")
+    service.set_thumbnail(record.id, thumbnail_source)
+    model_path = service.resolve_model_path(record.id)
+    thumbnail_path = service.resolve_thumbnail_path(record.id)
+
+    renamed = service.rename_category(category.id, " Renamed ")
+    assert renamed == type(category)(category.id, "Renamed")
+    assert service.get_model(record.id).category_id == category.id
+
+    service.delete_category(category.id)
+
+    retained = service.get_model(record.id)
+    assert retained.category_id is None
+    assert retained.tags == ("retained",)
+    assert model_path.read_bytes() == b"one"
+    assert thumbnail_path is not None and thumbnail_path.exists()
+
+
+@pytest.mark.parametrize("name", ["全部模型", " 未分类 "])
+def test_reserved_category_names_are_rejected(
+    library: tuple[ModelService, Database, LibraryConfig], name: str,
+) -> None:
+    service, _, _ = library
+    with pytest.raises(ValidationError):
+        service.create_category(name)
+    category = service.create_category("Allowed")
+    with pytest.raises(ValidationError):
+        service.rename_category(category.id, name)
+
+
+def test_category_service_reports_invalid_ids_and_name_conflicts(
+    library: tuple[ModelService, Database, LibraryConfig],
+) -> None:
+    service, _, _ = library
+    first = service.create_category("First")
+    service.create_category("Second")
+    with pytest.raises(ValidationError):
+        service.rename_category(first.id, "Second")
+    with pytest.raises(ValidationError):
+        service.rename_category(999, "Missing")
+    with pytest.raises(ValidationError):
+        service.delete_category(999)
+
+
 def test_unique_digest_is_enforced_at_insert(
     library: tuple[ModelService, Database, LibraryConfig], tmp_path: Path,
 ) -> None:

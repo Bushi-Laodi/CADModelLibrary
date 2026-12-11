@@ -6,6 +6,7 @@ import logging
 import threading
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +15,7 @@ from PyQt6.QtGui import QAction, QCloseEvent, QColor, QGuiApplication, QIcon, QP
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -25,6 +27,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -44,8 +47,13 @@ from cad_library.contracts import (
     SearchQuery,
     VersionControlPort,
 )
-from cad_library.exceptions import CadLibraryError, DuplicateModelError
-from cad_library.ui.dialogs import ModelMetadataDialog
+from cad_library.exceptions import CadLibraryError, DuplicateModelError, RepositoryError
+from cad_library.ui.dialogs import (
+    BatchCandidate,
+    BatchImportDialog,
+    ModelMetadataDialog,
+    scan_model_folder,
+)
 from cad_library.ui.thumbnail_workflow import ThumbnailWorkflow
 from cad_library.ui.version_control.workspace import VersionControlWorkspace
 from cad_library.ui.widgets.model_preview import ModelPreviewWidget
@@ -121,6 +129,154 @@ class _ServiceTask(QRunnable):
                 self._active_jobs.pop(self._job_id, None)
 
 
+class _BatchBridge(QObject):
+    progress = pyqtSignal(int, int, int, str)
+
+
+@dataclass(frozen=True)
+class _BatchOutcome:
+    successes: tuple[ModelRecord, ...]
+    duplicates: tuple[tuple[str, int], ...]
+    failures: tuple[tuple[str, str], ...]
+    unprocessed: tuple[str, ...]
+    cancelled: bool
+    fatal_error: str | None
+
+
+class _BatchImportTask(QRunnable):
+    """Import one confirmed candidate list serially on a worker thread."""
+
+    def __init__(
+        self,
+        *,
+        job_id: int,
+        service: ModelServicePort,
+        candidates: tuple[BatchCandidate, ...],
+        category_id: int | None,
+        cancelled: threading.Event,
+        bridge_ref: weakref.ReferenceType[_ServiceBridge],
+        progress_ref: weakref.ReferenceType[_BatchBridge],
+        accounting_lock: threading.Lock,
+        active_jobs: dict[int, str],
+        pending_deliveries: set[int],
+        next_delivery_id_fn: Callable[[], int],
+    ) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self._service = service
+        self._candidates = candidates
+        self._category_id = category_id
+        self._cancelled = cancelled
+        self._bridge_ref = bridge_ref
+        self._progress_ref = progress_ref
+        self._accounting_lock = accounting_lock
+        self._active_jobs = active_jobs
+        self._pending_deliveries = pending_deliveries
+        self._next_delivery_id_fn = next_delivery_id_fn
+
+    def run(self) -> None:
+        successes: list[ModelRecord] = []
+        duplicates: list[tuple[str, int]] = []
+        failures: list[tuple[str, str]] = []
+        fatal_error: str | None = None
+        processed = 0
+        try:
+            if self._category_id is not None:
+                try:
+                    valid_ids = {category.id for category in self._service.list_categories()}
+                    if self._category_id not in valid_ids:
+                        fatal_error = "目标分类已不存在，批量导入未开始。"
+                except RepositoryError as exc:
+                    fatal_error = str(exc)
+                except Exception:
+                    logger.exception("Unexpected error checking the batch target category")
+                    fatal_error = "无法确认目标分类，批量导入未开始。"
+
+            if fatal_error is None:
+                for candidate in self._candidates:
+                    if self._cancelled.is_set():
+                        break
+                    if self._category_id is not None:
+                        try:
+                            valid_ids = {category.id for category in self._service.list_categories()}
+                            if self._category_id not in valid_ids:
+                                fatal_error = "目标分类已不存在，已停止后续导入。"
+                                break
+                        except RepositoryError as exc:
+                            fatal_error = str(exc)
+                            break
+                        except Exception:
+                            logger.exception("Unexpected error checking the batch target category")
+                            fatal_error = "无法确认目标分类，已停止后续导入。"
+                            break
+                    try:
+                        record = self._service.import_model(
+                            candidate.source,
+                            ModelMetadata(
+                                name=candidate.source.stem,
+                                category_id=self._category_id,
+                            ),
+                        )
+                        successes.append(record)
+                    except DuplicateModelError as exc:
+                        duplicates.append((candidate.relative_path, exc.existing_id))
+                    except RepositoryError as exc:
+                        fatal_error = str(exc)
+                        break
+                    except CadLibraryError as exc:
+                        failures.append((candidate.relative_path, str(exc)))
+                    except Exception:
+                        logger.exception(
+                            "Unexpected error importing batch candidate %s",
+                            candidate.relative_path,
+                        )
+                        failures.append((candidate.relative_path, "发生未预期的导入错误。"))
+                    processed += 1
+                    progress = self._progress_ref()
+                    if progress is not None:
+                        try:
+                            progress.progress.emit(
+                                self._job_id,
+                                processed,
+                                len(self._candidates),
+                                candidate.relative_path,
+                            )
+                        except RuntimeError:
+                            pass
+
+            unprocessed = tuple(
+                candidate.relative_path for candidate in self._candidates[processed:]
+            )
+            outcome = _BatchOutcome(
+                tuple(successes),
+                tuple(duplicates),
+                tuple(failures),
+                unprocessed,
+                self._cancelled.is_set(),
+                fatal_error,
+            )
+            bridge = self._bridge_ref()
+            if bridge is not None:
+                with self._accounting_lock:
+                    delivery_id = self._next_delivery_id_fn()
+                    self._pending_deliveries.add(delivery_id)
+                try:
+                    bridge.completed.emit(
+                        delivery_id,
+                        self._job_id,
+                        "batch_import",
+                        None,
+                        outcome,
+                        None,
+                    )
+                except RuntimeError:
+                    with self._accounting_lock:
+                        self._pending_deliveries.discard(delivery_id)
+        finally:
+            with self._accounting_lock:
+                self._active_jobs.pop(self._job_id, None)
+
+
 def _format_size(size_bytes: int) -> str:
     if size_bytes < 1024:
         return f"{size_bytes} B"
@@ -170,6 +326,7 @@ class MainWindow(QMainWindow):
         self._selection_seq: int = 0
         self._list_seq: int = 0
         self._categories_seq: int = 0
+        self._counts_seq: int = 0
         self._initial_load_started: bool = False
 
         self._is_closing: bool = False
@@ -184,6 +341,12 @@ class MainWindow(QMainWindow):
         self._next_id: int = 0
         self._active_jobs: dict[int, str] = {}
         self._pending_deliveries: set[int] = set()
+        self._batch_cancel: threading.Event | None = None
+        self._batch_job_id: int | None = None
+        self._batch_dialog: BatchImportDialog | None = None
+        self._batch_progress: QProgressDialog | None = None
+        self._category_counts: dict[int | None, int] = {}
+        self._total_model_count = 0
 
         self._service_pool = QThreadPool(self)
         self._service_pool.setMaxThreadCount(4)
@@ -191,6 +354,10 @@ class MainWindow(QMainWindow):
         self._bridge = _ServiceBridge(self)
         self._bridge.completed.connect(
             self._on_service_completed, Qt.ConnectionType.QueuedConnection
+        )
+        self._batch_bridge = _BatchBridge(self)
+        self._batch_bridge.progress.connect(
+            self._on_batch_progress, Qt.ConnectionType.QueuedConnection
         )
 
         self._shutdown_timer = QTimer(self)
@@ -273,7 +440,7 @@ class MainWindow(QMainWindow):
         is_library = module == "library"
         self._nav_library_btn.setChecked(is_library)
         self._nav_vc_btn.setChecked(not is_library)
-        self._toolbar.setVisible(is_library)
+        self._toolbar.hide()
         if is_library:
             self._module_stack.setCurrentWidget(self._library_page)
         else:
@@ -283,9 +450,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ UI setup
 
     def _build_ui(self) -> None:
+        # Keep QAction objects for keyboard/menu integration and compatibility,
+        # but place the visible controls inside the model-library page.
         self._toolbar = QToolBar("主工具栏", self)
         self._toolbar.setMovable(False)
         self.addToolBar(self._toolbar)
+        self._toolbar.hide()
 
         self._action_import = QAction("导入", self)
         self._action_edit = QAction("编辑", self)
@@ -303,63 +473,94 @@ class MainWindow(QMainWindow):
         self._action_reset_cam.triggered.connect(self._preview.reset_camera)
         self._action_exit.triggered.connect(self.close)
 
-        for action in (
-            self._action_import,
-            self._action_edit,
-            self._action_delete,
-            self._action_export,
-            self._action_refresh,
-            self._action_reset_cam,
-        ):
-            self._toolbar.addAction(action)
+        self._library_page = QWidget(self)
+        self._library_page.setObjectName("libraryPage")
+        page_layout = QVBoxLayout(self._library_page)
+        page_layout.setContentsMargins(20, 18, 20, 14)
+        page_layout.setSpacing(14)
 
-        self._toolbar.addSeparator()
+        page_header = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title = QLabel("模型库", self._library_page)
+        title.setObjectName("pageTitle")
+        self._library_count_label = QLabel("0 个模型", self._library_page)
+        self._library_count_label.setObjectName("mutedText")
+        title_col.addWidget(title)
+        title_col.addWidget(self._library_count_label)
+        page_header.addLayout(title_col)
+        page_header.addStretch(1)
+        self._refresh_btn = QPushButton("刷新", self._library_page)
+        self._batch_import_btn = QPushButton("批量导入", self._library_page)
+        self._import_btn = QPushButton("＋  导入模型", self._library_page)
+        self._import_btn.setObjectName("primaryButton")
+        self._refresh_btn.clicked.connect(self.refresh_all)
+        self._batch_import_btn.clicked.connect(self._on_batch_import_clicked)
+        self._import_btn.clicked.connect(self._on_import_clicked)
+        page_header.addWidget(self._refresh_btn)
+        page_header.addWidget(self._batch_import_btn)
+        page_header.addWidget(self._import_btn)
+        page_layout.addLayout(page_header)
 
-        self._search_input = QLineEdit(self)
-        self._search_input.setPlaceholderText("搜索名称或描述...")
-        self._search_input.setMaximumWidth(220)
-        self._search_input.returnPressed.connect(self.refresh_models)
-        self._toolbar.addWidget(self._search_input)
-
-        self._format_combo = QComboBox(self)
-        self._format_combo.addItem("全部格式", None)
-        self._format_combo.addItem("STEP", "step")
-        self._format_combo.addItem("STL", "stl")
-        self._format_combo.currentIndexChanged.connect(self.refresh_models)
-        self._toolbar.addWidget(self._format_combo)
-
-        self._tag_input = QLineEdit(self)
-        self._tag_input.setPlaceholderText("标签筛选 (逗号分隔)")
-        self._tag_input.setMaximumWidth(180)
-        self._tag_input.returnPressed.connect(self.refresh_models)
-        self._toolbar.addWidget(self._tag_input)
-
-        self._search_btn = QPushButton("搜索", self)
-        self._search_btn.clicked.connect(self.refresh_models)
-        self._toolbar.addWidget(self._search_btn)
-
-        self._toolbar.addSeparator()
-        self._toolbar.addAction(self._action_exit)
-
-        # Left pane: categories
-        left_panel = QWidget(self)
+        # Left pane: category navigation and management.
+        left_panel = QFrame(self._library_page)
+        left_panel.setObjectName("libraryPanel")
         left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(4, 4, 4, 4)
-        left_layout.addWidget(QLabel("分类", left_panel))
+        left_layout.setContentsMargins(10, 10, 10, 10)
+        category_head = QHBoxLayout()
+        category_head.addWidget(QLabel("分类", left_panel))
+        category_head.addStretch(1)
+        self._new_category_btn = QPushButton("＋", left_panel)
+        self._new_category_btn.setToolTip("新建分类")
+        self._new_category_btn.setFixedWidth(32)
+        self._new_category_btn.clicked.connect(self._on_new_category_clicked)
+        category_head.addWidget(self._new_category_btn)
+        left_layout.addLayout(category_head)
 
         self._category_list = QListWidget(left_panel)
         self._category_list.currentItemChanged.connect(self._on_category_changed)
         left_layout.addWidget(self._category_list, stretch=1)
+        category_actions = QHBoxLayout()
+        self._rename_category_btn = QPushButton("重命名", left_panel)
+        self._delete_category_btn = QPushButton("删除", left_panel)
+        self._delete_category_btn.setObjectName("dangerButton")
+        self._rename_category_btn.clicked.connect(self._on_rename_category_clicked)
+        self._delete_category_btn.clicked.connect(self._on_delete_category_clicked)
+        category_actions.addWidget(self._rename_category_btn)
+        category_actions.addWidget(self._delete_category_btn)
+        left_layout.addLayout(category_actions)
 
-        self._new_category_btn = QPushButton("新建分类", left_panel)
-        self._new_category_btn.clicked.connect(self._on_new_category_clicked)
-        left_layout.addWidget(self._new_category_btn)
-
-        # Middle pane: model table
-        middle_panel = QWidget(self)
+        # Middle pane: search, filters, model table, and model operations.
+        middle_panel = QFrame(self._library_page)
+        middle_panel.setObjectName("libraryPanel")
         middle_layout = QVBoxLayout(middle_panel)
-        middle_layout.setContentsMargins(4, 4, 4, 4)
-        middle_layout.addWidget(QLabel("模型列表", middle_panel))
+        middle_layout.setContentsMargins(10, 10, 10, 10)
+        list_head = QHBoxLayout()
+        list_head.addWidget(QLabel("模型列表", middle_panel))
+        list_head.addStretch(1)
+        self._shown_count_label = QLabel("显示 0 个", middle_panel)
+        self._shown_count_label.setObjectName("mutedText")
+        list_head.addWidget(self._shown_count_label)
+        middle_layout.addLayout(list_head)
+
+        filters = QHBoxLayout()
+        self._search_input = QLineEdit(middle_panel)
+        self._search_input.setPlaceholderText("搜索名称或描述…")
+        self._search_input.returnPressed.connect(self.refresh_models)
+        filters.addWidget(self._search_input, stretch=1)
+        self._format_combo = QComboBox(middle_panel)
+        self._format_combo.addItem("全部格式", None)
+        self._format_combo.addItem("STEP", "step")
+        self._format_combo.addItem("STL", "stl")
+        self._format_combo.currentIndexChanged.connect(self.refresh_models)
+        filters.addWidget(self._format_combo)
+        self._tag_input = QLineEdit(middle_panel)
+        self._tag_input.setPlaceholderText("标签（逗号分隔）")
+        self._tag_input.returnPressed.connect(self.refresh_models)
+        filters.addWidget(self._tag_input)
+        self._search_btn = QPushButton("搜索", middle_panel)
+        self._search_btn.clicked.connect(self.refresh_models)
+        filters.addWidget(self._search_btn)
+        middle_layout.addLayout(filters)
 
         self._model_table = QTableWidget(0, 5, middle_panel)
         self._model_table.setHorizontalHeaderLabels(["缩略图", "名称", "格式", "大小", "标签"])
@@ -381,21 +582,79 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._model_table.itemSelectionChanged.connect(self._on_table_selection_changed)
         middle_layout.addWidget(self._model_table, stretch=1)
+        self._empty_label = QLabel("模型库为空，点击“导入模型”开始使用。", middle_panel)
+        self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setObjectName("mutedText")
+        self._empty_label.hide()
+        middle_layout.addWidget(self._empty_label, stretch=1)
+        model_actions = QHBoxLayout()
+        model_actions.addStretch(1)
+        self._edit_btn = QPushButton("编辑", middle_panel)
+        self._delete_btn = QPushButton("删除", middle_panel)
+        self._delete_btn.setObjectName("dangerButton")
+        self._export_btn = QPushButton("导出", middle_panel)
+        self._edit_btn.clicked.connect(self._on_edit_clicked)
+        self._delete_btn.clicked.connect(self._on_delete_clicked)
+        self._export_btn.clicked.connect(self._on_export_clicked)
+        model_actions.addWidget(self._edit_btn)
+        model_actions.addWidget(self._delete_btn)
+        model_actions.addWidget(self._export_btn)
+        middle_layout.addLayout(model_actions)
 
-        # Right pane: embedded preview widget
-        right_panel = QWidget(self)
+        # Right pane: existing VTK preview plus model facts.
+        right_panel = QFrame(self._library_page)
+        right_panel.setObjectName("libraryPanel")
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(4, 4, 4, 4)
-        right_layout.addWidget(QLabel("三维预览", right_panel))
+        right_layout.setContentsMargins(10, 10, 10, 10)
+        preview_head = QHBoxLayout()
+        preview_head.addWidget(QLabel("三维模型预览", right_panel))
+        preview_head.addStretch(1)
+        self._reset_view_btn = QPushButton("重置视角", right_panel)
+        self._reset_view_btn.clicked.connect(self._preview.reset_camera)
+        preview_head.addWidget(self._reset_view_btn)
+        right_layout.addLayout(preview_head)
         self._preview.setParent(right_panel)
         right_layout.addWidget(self._preview, stretch=1)
+        self._detail_name = QLabel("请选择一个模型", right_panel)
+        self._detail_name.setObjectName("detailTitle")
+        self._detail_description = QLabel("", right_panel)
+        self._detail_description.setWordWrap(True)
+        self._detail_description.setObjectName("mutedText")
+        self._detail_facts = QLabel("", right_panel)
+        self._detail_facts.setWordWrap(True)
+        right_layout.addWidget(self._detail_name)
+        right_layout.addWidget(self._detail_description)
+        right_layout.addWidget(self._detail_facts)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        splitter = QSplitter(Qt.Orientation.Horizontal, self._library_page)
         splitter.addWidget(left_panel)
         splitter.addWidget(middle_panel)
         splitter.addWidget(right_panel)
         splitter.setSizes([180, 500, 520])
-        self._library_page = splitter
+        page_layout.addWidget(splitter, stretch=1)
+
+        self._library_page.setStyleSheet(
+            "#libraryPage { background-color: #f2f5f9; color: #182535; }"
+            "#libraryPanel { background-color: white; border: 1px solid #dce5ef;"
+            " border-radius: 10px; }"
+            "#pageTitle { font-size: 25px; font-weight: 700; }"
+            "#detailTitle { font-size: 16px; font-weight: 700; }"
+            "#mutedText { color: #566b84; }"
+            "QPushButton { min-height: 28px; padding: 3px 10px; border: 1px solid #d4dfed;"
+            " border-radius: 6px; background-color: #f8faff; font-weight: 600; }"
+            "QPushButton:hover { background-color: #edf4ff; border-color: #adcaee; }"
+            "QPushButton:disabled { color: #97a5b5; background-color: #f4f6f8; }"
+            "#primaryButton { color: white; background-color: #2356bf; border-color: #2356bf; }"
+            "#dangerButton { color: #972d37; }"
+            "QLineEdit, QComboBox { min-height: 30px; border: 1px solid #d7e1ef;"
+            " border-radius: 6px; background-color: #fbfcff; padding: 2px 7px; }"
+            "QListWidget { border: 0; background: transparent; outline: none; }"
+            "QListWidget::item { min-height: 31px; border-radius: 6px; padding: 3px 6px; }"
+            "QListWidget::item:selected { color: #204ca5; background-color: #eaf1ff; }"
+            "QTableWidget { border: 0; gridline-color: #edf1f6; background: white; }"
+            "QHeaderView::section { background-color: #f4f7fc; color: #4e6480;"
+            " border: 0; border-bottom: 1px solid #e8eef7; padding: 5px; }"
+        )
 
         # Application shell: top module navigation + independent P5/P6 pages
         central = QWidget(self)
@@ -458,6 +717,7 @@ class MainWindow(QMainWindow):
 
         self.statusBar().showMessage("就绪")
         self._populate_category_list([])
+        self._update_model_action_state()
 
     def _connect_components(self) -> None:
         self._preview.load_finished.connect(self._on_preview_load_finished)
@@ -565,6 +825,7 @@ class MainWindow(QMainWindow):
         if self._is_closing or self._shutdown_completed:
             return
         self.refresh_categories()
+        self.refresh_category_counts()
         self.refresh_models()
 
     def refresh_categories(self) -> None:
@@ -573,6 +834,17 @@ class MainWindow(QMainWindow):
         self._categories_seq += 1
         seq = self._categories_seq
         self._submit_service_job("list_categories", self._service.list_categories, seq)
+
+    def refresh_category_counts(self) -> None:
+        if self._is_closing or self._shutdown_completed:
+            return
+        self._counts_seq += 1
+        seq = self._counts_seq
+        self._submit_service_job(
+            "list_category_counts",
+            lambda: self._service.list_models(SearchQuery()),
+            seq,
+        )
 
     def refresh_models(self) -> None:
         if self._is_closing or self._shutdown_completed:
@@ -655,6 +927,77 @@ class MainWindow(QMainWindow):
             name,
         )
 
+    def rename_category_async(self, category_id: int, name: str) -> None:
+        if self._is_closing or self._shutdown_completed:
+            return
+        self._submit_service_job(
+            "rename_category",
+            lambda cid=category_id, n=name: self._service.rename_category(cid, n),
+            category_id,
+        )
+
+    def delete_category_async(self, category_id: int) -> None:
+        if self._is_closing or self._shutdown_completed or self._batch_job_id is not None:
+            return
+        self._submit_service_job(
+            "delete_category",
+            lambda cid=category_id: self._service.delete_category(cid),
+            category_id,
+        )
+
+    def start_batch_import(
+        self, candidates: tuple[BatchCandidate, ...], category_id: int | None,
+    ) -> int | None:
+        """Start one serial batch; exposed for focused UI tests."""
+        if (
+            self._is_closing
+            or self._shutdown_completed
+            or self._batch_job_id is not None
+            or not candidates
+        ):
+            return None
+        with self._accounting_lock:
+            job_id = self._alloc_id_locked()
+            self._active_jobs[job_id] = "batch_import"
+        cancelled = threading.Event()
+        self._batch_cancel = cancelled
+        self._batch_job_id = job_id
+        task = _BatchImportTask(
+            job_id=job_id,
+            service=self._service,
+            candidates=candidates,
+            category_id=category_id,
+            cancelled=cancelled,
+            bridge_ref=weakref.ref(self._bridge),
+            progress_ref=weakref.ref(self._batch_bridge),
+            accounting_lock=self._accounting_lock,
+            active_jobs=self._active_jobs,
+            pending_deliveries=self._pending_deliveries,
+            next_delivery_id_fn=self._alloc_id_locked,
+        )
+        try:
+            self._service_pool.start(task)
+        except Exception:
+            with self._accounting_lock:
+                self._active_jobs.pop(job_id, None)
+            self._batch_cancel = None
+            self._batch_job_id = None
+            self._report_error("无法启动批量导入任务。")
+            return None
+
+        progress = QProgressDialog("准备批量导入…", "取消", 0, len(candidates), self)
+        progress.setWindowTitle("批量导入模型")
+        # A modal QProgressDialog pumps events in setValue(), which can deliver
+        # batch completion and dispose of this dialog inside a progress callback.
+        progress.setWindowModality(Qt.WindowModality.NonModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        progress.canceled.connect(cancelled.set)
+        self._batch_progress = progress
+        self._set_batch_active(True)
+        progress.show()
+        return job_id
+
     def _request_thumbnail_path_async(self, model_id: int) -> None:
         if self._is_closing or self._shutdown_completed:
             return
@@ -688,6 +1031,17 @@ class MainWindow(QMainWindow):
                 if context != self._categories_seq:
                     return
                 self._populate_category_list(result)
+            elif kind == "list_category_counts":
+                if context != self._counts_seq:
+                    return
+                records: list[ModelRecord] = result
+                counts: dict[int | None, int] = {}
+                for record in records:
+                    counts[record.category_id] = counts.get(record.category_id, 0) + 1
+                self._category_counts = counts
+                self._total_model_count = len(records)
+                self._library_count_label.setText(f"{len(records)} 个模型")
+                self._update_category_labels()
             elif kind == "list_models":
                 seq, uncategorized_only = context
                 if seq != self._list_seq:
@@ -707,12 +1061,12 @@ class MainWindow(QMainWindow):
             elif kind == "import_model":
                 record: ModelRecord = result
                 self.statusBar().showMessage(f"导入成功: {record.name} (ID {record.id})")
-                self.refresh_models()
+                self.refresh_all()
                 self._thumbnail_workflow.request(record.id)
             elif kind == "update_model":
                 record = result
                 self.statusBar().showMessage(f"已更新模型: {record.name} (ID {record.id})")
-                self.refresh_models()
+                self.refresh_all()
             elif kind == "delete_model":
                 deleted_id: int = context
                 self.statusBar().showMessage(f"已删除模型 #{deleted_id}")
@@ -720,7 +1074,7 @@ class MainWindow(QMainWindow):
                     self._selected_model_id = None
                     self._selection_seq += 1
                     self._preview.clear()
-                self.refresh_models()
+                self.refresh_all()
             elif kind == "export_model":
                 model_id, dest_name = context
                 self.statusBar().showMessage(f"模型 #{model_id} 已导出为 {dest_name}")
@@ -728,6 +1082,21 @@ class MainWindow(QMainWindow):
                 cat: Category = result
                 self.statusBar().showMessage(f"已创建分类: {cat.name}")
                 self.refresh_categories()
+            elif kind == "rename_category":
+                cat = result
+                self.statusBar().showMessage(f"已将分类重命名为“{cat.name}”")
+                self.refresh_categories()
+                self.refresh_models()
+            elif kind == "delete_category":
+                self._category_filter = _UNCATEGORIZED_KEY
+                self.statusBar().showMessage("分类已删除，原有模型已移至“未分类”")
+                self.refresh_all()
+            elif kind == "scan_batch":
+                dialog, token = context
+                if dialog is self._batch_dialog and dialog.isVisible():
+                    dialog.apply_scan_result(token, result)
+            elif kind == "batch_import":
+                self._finish_batch_import(result)
         finally:
             with self._accounting_lock:
                 self._pending_deliveries.discard(delivery_id)
@@ -743,6 +1112,13 @@ class MainWindow(QMainWindow):
             self._highlight_model_row(error.existing_id)
             return
 
+        if kind in ("create_category", "rename_category"):
+            self._report_error("分类名称不可用；请检查名称是否为空、重复或使用了保留名称。")
+            return
+        if kind == "delete_category":
+            self._report_error("无法删除该分类，请刷新后重试。")
+            return
+
         if isinstance(error, CadLibraryError):
             msg = str(error)
         else:
@@ -755,6 +1131,46 @@ class MainWindow(QMainWindow):
             self._preview.clear()
 
         self._report_error(msg)
+
+    def _on_batch_progress(
+        self, job_id: int, completed: int, total: int, relative_path: str,
+    ) -> None:
+        if self._is_closing or job_id != self._batch_job_id:
+            return
+        if self._batch_progress is not None:
+            self._batch_progress.setMaximum(total)
+            self._batch_progress.setValue(completed)
+            self._batch_progress.setLabelText(
+                f"正在导入 {completed}/{total}\n{relative_path}"
+            )
+
+    def _finish_batch_import(self, outcome: _BatchOutcome) -> None:
+        if self._batch_progress is not None:
+            self._batch_progress.close()
+            self._batch_progress.deleteLater()
+            self._batch_progress = None
+        self._batch_job_id = None
+        self._batch_cancel = None
+        self._set_batch_active(False)
+        for record in outcome.successes:
+            self._thumbnail_workflow.request(record.id)
+        self.refresh_all()
+
+        summary = (
+            f"成功 {len(outcome.successes)}，重复 {len(outcome.duplicates)}，"
+            f"失败 {len(outcome.failures)}，未处理 {len(outcome.unprocessed)}。"
+        )
+        details = [summary]
+        if outcome.cancelled:
+            details.append("任务已按请求取消。")
+        if outcome.fatal_error:
+            details.append(f"停止原因：{outcome.fatal_error}")
+        for path, reason in outcome.failures[:12]:
+            details.append(f"{path}：{reason}")
+        if len(outcome.failures) > 12:
+            details.append(f"另有 {len(outcome.failures) - 12} 个失败项。")
+        self.statusBar().showMessage(summary)
+        QMessageBox.information(self, "批量导入完成", "\n".join(details))
 
     def _report_error(self, message: str) -> None:
         self._last_error = message
@@ -769,16 +1185,19 @@ class MainWindow(QMainWindow):
 
         all_item = QListWidgetItem("全部模型")
         all_item.setData(Qt.ItemDataRole.UserRole, _ALL_CATEGORIES_KEY)
+        all_item.setData(Qt.ItemDataRole.UserRole + 1, "全部模型")
         self._category_list.addItem(all_item)
 
         uncat_item = QListWidgetItem("未分类")
         uncat_item.setData(Qt.ItemDataRole.UserRole, _UNCATEGORIZED_KEY)
+        uncat_item.setData(Qt.ItemDataRole.UserRole + 1, "未分类")
         self._category_list.addItem(uncat_item)
 
         selected_row = 0
         for idx, cat in enumerate(self._categories, start=2):
             item = QListWidgetItem(cat.name)
             item.setData(Qt.ItemDataRole.UserRole, ("category", cat.id))
+            item.setData(Qt.ItemDataRole.UserRole + 1, cat.name)
             self._category_list.addItem(item)
             if self._category_filter == ("category", cat.id):
                 selected_row = idx
@@ -790,6 +1209,52 @@ class MainWindow(QMainWindow):
 
         self._category_list.setCurrentRow(selected_row)
         self._category_list.blockSignals(False)
+        self._update_category_labels()
+        self._update_category_action_state()
+
+    def _update_category_labels(self) -> None:
+        for row in range(self._category_list.count()):
+            item = self._category_list.item(row)
+            if item is None:
+                continue
+            key = item.data(Qt.ItemDataRole.UserRole)
+            name = item.data(Qt.ItemDataRole.UserRole + 1)
+            if key == _ALL_CATEGORIES_KEY:
+                count = self._total_model_count
+            elif key == _UNCATEGORIZED_KEY:
+                count = self._category_counts.get(None, 0)
+            elif isinstance(key, tuple) and key[0] == "category":
+                count = self._category_counts.get(key[1], 0)
+            else:
+                count = 0
+            item.setText(f"{name}    {count}")
+
+    def _selected_category(self) -> Category | None:
+        current = self._category_list.currentItem()
+        if current is None:
+            return None
+        key = current.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(key, tuple) or key[0] != "category":
+            return None
+        return next((category for category in self._categories if category.id == key[1]), None)
+
+    def _update_category_action_state(self) -> None:
+        manageable = self._selected_category() is not None
+        self._rename_category_btn.setEnabled(manageable and not self._is_closing)
+        self._delete_category_btn.setEnabled(
+            manageable and not self._is_closing and self._batch_job_id is None
+        )
+
+    def _set_batch_active(self, active: bool) -> None:
+        self._batch_import_btn.setEnabled(not active and not self._is_closing)
+        self._import_btn.setEnabled(not active and not self._is_closing)
+        self._new_category_btn.setEnabled(not active and not self._is_closing)
+        self._rename_category_btn.setEnabled(
+            not active and not self._is_closing and self._selected_category() is not None
+        )
+        self._delete_category_btn.setEnabled(
+            not active and not self._is_closing and self._selected_category() is not None
+        )
 
     def _populate_model_table(self, records: list[ModelRecord]) -> None:
         self._models_by_id = {r.id: r for r in records}
@@ -826,6 +1291,15 @@ class MainWindow(QMainWindow):
                 self._preview.clear()
 
         self._model_table.blockSignals(False)
+        self._shown_count_label.setText(f"显示 {len(records)} 个")
+        self._empty_label.setText(
+            "模型库为空，点击“导入模型”开始使用。"
+            if self._total_model_count == 0
+            else "没有符合当前筛选条件的模型。"
+        )
+        self._empty_label.setVisible(not records)
+        self._model_table.setVisible(bool(records))
+        self._update_model_action_state()
 
         for record in records:
             if record.thumbnail_path is not None:
@@ -867,6 +1341,7 @@ class MainWindow(QMainWindow):
         data = current.data(Qt.ItemDataRole.UserRole)
         if isinstance(data, tuple) and len(data) == 2:
             self._category_filter = data
+            self._update_category_action_state()
             self.refresh_models()
 
     def _on_table_selection_changed(self) -> None:
@@ -875,6 +1350,7 @@ class MainWindow(QMainWindow):
         selected_rows = self._model_table.selectionModel().selectedRows()
         if not selected_rows:
             self.select_model(None)
+            self._update_model_action_state()
             return
         row = selected_rows[0].row()
         item = self._model_table.item(row, 0)
@@ -884,6 +1360,32 @@ class MainWindow(QMainWindow):
         model_id = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(model_id, int):
             self.select_model(model_id)
+        self._update_model_action_state()
+
+    def _update_model_action_state(self) -> None:
+        record = self._models_by_id.get(self._selected_model_id or -1)
+        enabled = record is not None and not self._is_closing
+        for control in (self._edit_btn, self._delete_btn, self._export_btn, self._reset_view_btn):
+            control.setEnabled(enabled)
+        self._action_edit.setEnabled(enabled)
+        self._action_delete.setEnabled(enabled)
+        self._action_export.setEnabled(enabled)
+        self._action_reset_cam.setEnabled(enabled)
+        if record is None:
+            self._detail_name.setText("请选择一个模型")
+            self._detail_description.clear()
+            self._detail_facts.clear()
+            return
+        category_name = next(
+            (category.name for category in self._categories if category.id == record.category_id),
+            "未分类",
+        )
+        self._detail_name.setText(record.name)
+        self._detail_description.setText(record.description)
+        self._detail_facts.setText(
+            f"格式  {record.format.upper()}    大小  {_format_size(record.size_bytes)}    "
+            f"分类  {category_name}"
+        )
 
     def _on_import_clicked(self) -> None:
         if self._is_closing:
@@ -965,6 +1467,73 @@ class MainWindow(QMainWindow):
         if ok and name.strip():
             self.create_category_async(name.strip())
 
+    def _on_rename_category_clicked(self) -> None:
+        if self._is_closing:
+            return
+        category = self._selected_category()
+        if category is None:
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "重命名分类",
+            "分类名称:",
+            QLineEdit.EchoMode.Normal,
+            category.name,
+        )
+        if ok and name.strip() and name.strip() != category.name:
+            self.rename_category_async(category.id, name)
+
+    def _on_delete_category_clicked(self) -> None:
+        if self._is_closing or self._batch_job_id is not None:
+            return
+        category = self._selected_category()
+        if category is None:
+            return
+        affected = self._category_counts.get(category.id, 0)
+        message = f"确定删除分类“{category.name}”吗？"
+        if affected:
+            message += f"\n该分类下的 {affected} 个模型将移至“未分类”。"
+        reply = QMessageBox.question(
+            self,
+            "删除分类",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.delete_category_async(category.id)
+
+    def _on_batch_import_clicked(self) -> None:
+        if self._is_closing or self._batch_job_id is not None:
+            return
+        category = self._selected_category()
+        dialog = BatchImportDialog(
+            self._categories,
+            category.id if category is not None else None,
+            self,
+        )
+        self._batch_dialog = dialog
+
+        def request_scan(
+            root: Path, include_step: bool, include_stl: bool, token: int,
+        ) -> None:
+            self._submit_service_job(
+                "scan_batch",
+                lambda r=root, step=include_step, stl=include_stl: scan_model_folder(
+                    r, include_step=step, include_stl=stl
+                ),
+                (dialog, token),
+            )
+
+        dialog.scan_requested.connect(request_scan)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        candidates = dialog.candidates
+        category_id = dialog.category_id
+        self._batch_dialog = None
+        dialog.deleteLater()
+        if accepted and candidates:
+            self.start_batch_import(candidates, category_id)
+
     # ------------------------------------------------ Preview & Thumbnail signals
 
     def _on_preview_load_finished(self, source: Path) -> None:
@@ -1020,11 +1589,21 @@ class MainWindow(QMainWindow):
         self._selection_seq += 1
         self._list_seq += 1
         self._categories_seq += 1
+        self._counts_seq += 1
+        if self._batch_cancel is not None:
+            self._batch_cancel.set()
         self._toolbar.setEnabled(False)
         self._module_nav.setEnabled(False)
         self._category_list.setEnabled(False)
         self._model_table.setEnabled(False)
         self._new_category_btn.setEnabled(False)
+        self._rename_category_btn.setEnabled(False)
+        self._delete_category_btn.setEnabled(False)
+        self._batch_import_btn.setEnabled(False)
+        self._import_btn.setEnabled(False)
+        self._refresh_btn.setEnabled(False)
+        if self._batch_progress is not None:
+            self._batch_progress.setLabelText("正在关闭，等待当前文件导入完成…")
         self.statusBar().showMessage("正在关闭，等待后台任务完成...")
 
         self._preview_shutdown_done = self._preview.state == "shutdown"
@@ -1118,6 +1697,12 @@ class MainWindow(QMainWindow):
         self._models_by_id.clear()
         self._categories.clear()
         self._selected_model_id = None
+        self._batch_cancel = None
+        self._batch_job_id = None
+        if self._batch_progress is not None:
+            self._batch_progress.close()
+            self._batch_progress.deleteLater()
+            self._batch_progress = None
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._shutdown_completed:

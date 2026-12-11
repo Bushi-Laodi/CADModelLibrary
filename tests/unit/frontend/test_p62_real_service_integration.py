@@ -403,6 +403,16 @@ def test_real_service_init_failure_degrades_p6_and_preserves_real_p5_library(
                     lambda: any(m.id == imported.id for m in win.model_records)
                 )
                 assert any(m.name == "P5降级验证球体" for m in win.model_records)
+
+                win.show()
+                qapp.processEvents()
+                search_top = win._search_input.y()
+                win.set_search_filters(keyword="no matching model")
+                win.refresh_models()
+                _pump_until(lambda: win._empty_label.isVisible())
+                qapp.processEvents()
+                assert not win.model_records
+                assert win._search_input.y() == search_top
             finally:
                 _shutdown_window(win)
 

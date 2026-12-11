@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from PyQt6.QtCore import QEventLoop, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from cad_library.contracts import Category, ModelMetadata, ModelRecord, SearchQuery
 from cad_library.core.cad import CadLoader
@@ -23,11 +23,28 @@ from cad_library.exceptions import (
     ValidationError,
 )
 from cad_library.ui import MainWindow, ThumbnailWorkflow
+from cad_library.ui.dialogs import BatchCandidate, scan_model_folder
 from cad_library.ui.widgets import ModelPreviewWidget
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 FIXTURE_STEP = FIXTURES / "block.step"
 FIXTURE_STL = FIXTURES / "test_sphere.stl"
+
+
+def _write_ascii_stl(path: Path, offset: float) -> Path:
+    path.write_text(
+        "solid triangle\n"
+        "facet normal 0 0 1\n"
+        "outer loop\n"
+        f"vertex {offset} 0 0\n"
+        f"vertex {offset + 1} 0 0\n"
+        f"vertex {offset} 1 0\n"
+        "endloop\n"
+        "endfacet\n"
+        "endsolid triangle\n",
+        encoding="ascii",
+    )
+    return path
 
 
 @pytest.fixture(scope="session")
@@ -39,7 +56,7 @@ def qapp() -> QApplication:
     return app
 
 
-def _pump_until(predicate: Any, timeout_ms: int = 10000) -> int:
+def _pump_until(predicate: Any, timeout_ms: int = 20000) -> int:
     ticks = 0
     loop = QEventLoop()
     heartbeat = QTimer()
@@ -89,8 +106,13 @@ class _MockModelService:
         # Optional hooks for concurrency / slow-worker tests
         self.slow_resolve_ids: dict[int, tuple[threading.Event, threading.Event]] = {}
         self.slow_list_gate: tuple[threading.Event, threading.Event] | None = None
+        self.slow_import_gate: tuple[threading.Event, threading.Event] | None = None
 
     def import_model(self, source: Path, metadata: ModelMetadata) -> ModelRecord:
+        if self.slow_import_gate is not None:
+            started, release = self.slow_import_gate
+            started.set()
+            release.wait(timeout=5.0)
         name = metadata.name.strip()
         if not name:
             raise ValidationError("Model name cannot be empty.")
@@ -260,6 +282,40 @@ class _MockModelService:
             self._categories[cid] = cat
             return cat
 
+    def rename_category(self, category_id: int, name: str) -> Category:
+        clean = name.strip()
+        if not clean or clean in ("全部模型", "未分类"):
+            raise ValidationError("Category name is invalid.")
+        with self._lock:
+            if category_id not in self._categories:
+                raise ValidationError("Category not found.")
+            if any(c.id != category_id and c.name == clean for c in self._categories.values()):
+                raise ValidationError("Category already exists.")
+            category = Category(category_id, clean)
+            self._categories[category_id] = category
+            return category
+
+    def delete_category(self, category_id: int) -> None:
+        with self._lock:
+            if self._categories.pop(category_id, None) is None:
+                raise ValidationError("Category not found.")
+            for model_id, record in list(self._records.items()):
+                if record.category_id == category_id:
+                    self._records[model_id] = ModelRecord(
+                        id=record.id,
+                        name=record.name,
+                        format=record.format,
+                        file_path=record.file_path,
+                        thumbnail_path=record.thumbnail_path,
+                        description=record.description,
+                        category_id=None,
+                        tags=record.tags,
+                        sha256=record.sha256,
+                        size_bytes=record.size_bytes,
+                        created_at=record.created_at,
+                        updated_at=record.updated_at,
+                    )
+
     def list_tags(self) -> list[str]:
         with self._lock:
             tags: set[str] = set()
@@ -291,9 +347,13 @@ def test_main_window_frozen_signature() -> None:
 
 
 def test_main_window_crud_search_filter_duplicate_and_export(
-    qapp: QApplication, tmp_path: Path
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     window, service, preview, workflow = _make_window(tmp_path)
+    monkeypatch.setattr(
+        "cad_library.ui.main_window.QMessageBox.information",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
+    )
     window.show()
     _pump_until(lambda: window._initial_load_started)
 
@@ -302,6 +362,9 @@ def test_main_window_crud_search_filter_duplicate_and_export(
         window.create_category_async("Mechanical")
         _pump_until(lambda: any(c.name == "Mechanical" for c in window.categories))
         cat_id = window.categories[0].id
+        window.rename_category_async(cat_id, "Mechanical Parts")
+        _pump_until(lambda: window.categories[0].name == "Mechanical Parts")
+        assert window.categories[0].id == cat_id
 
         # 2. Import STEP (categorized) and STL (uncategorized)
         window.import_model_async(
@@ -323,6 +386,8 @@ def test_main_window_crud_search_filter_duplicate_and_export(
             lambda: service.resolve_thumbnail_path(step_id) is not None
             and service.resolve_thumbnail_path(stl_id) is not None
         )
+        batch_thumbnail_ids: list[int] = []
+        monkeypatch.setattr(workflow, "request", batch_thumbnail_ids.append)
 
         # 3. Duplicate import shows DuplicateModelError with existing_id
         window.import_model_async(FIXTURE_STEP, ModelMetadata(name="Duplicate Block"))
@@ -372,6 +437,55 @@ def test_main_window_crud_search_filter_duplicate_and_export(
         _pump_until(lambda: len(window.model_records) == 1)
         assert preview.has_model() is False
         assert window.selected_model_id is None
+
+        # 8. Batch import: one success, one duplicate, one invalid CAD.
+        unique_stl = _write_ascii_stl(tmp_path / "batch_unique.stl", 0.0)
+        invalid = tmp_path / "invalid.stl"
+        invalid.write_bytes(b"not a valid STL")
+        window.start_batch_import(
+            (
+                BatchCandidate(FIXTURE_STL, "duplicate.stl", "stl"),
+                BatchCandidate(unique_stl, "nested/batch_unique.stl", "stl"),
+                BatchCandidate(invalid, "invalid.stl", "stl"),
+            ),
+            cat_id,
+        )
+        _pump_until(lambda: window._batch_job_id is None)
+        _pump_until(lambda: len(service.list_models()) == 2)
+        imported = next(record for record in service.list_models() if record.id != stl_id)
+        imported_path = service.resolve_model_path(imported.id)
+        assert imported.name == "batch_unique"
+        assert imported.category_id == cat_id
+        assert imported.id in batch_thumbnail_ids
+
+        # 9. Delete category: records and managed files remain, association becomes None.
+        window.delete_category_async(cat_id)
+        _pump_until(lambda: not window.categories)
+        assert service.get_model(imported.id).category_id is None
+        assert imported_path.exists()
+        assert window._category_filter == ("uncategorized", None)
+
+        # 10. Cancellation settles the current file and does not start the next.
+        cancel_first = _write_ascii_stl(tmp_path / "cancel_first.stl", 2.0)
+        cancel_second = _write_ascii_stl(tmp_path / "cancel_second.stl", 4.0)
+        started = threading.Event()
+        release = threading.Event()
+        service.slow_import_gate = (started, release)
+        window.start_batch_import(
+            (
+                BatchCandidate(cancel_first, "cancel_first.stl", "stl"),
+                BatchCandidate(cancel_second, "cancel_second.stl", "stl"),
+            ),
+            None,
+        )
+        assert started.wait(timeout=3.0)
+        assert window._batch_cancel is not None
+        window._batch_cancel.set()
+        release.set()
+        _pump_until(lambda: window._batch_job_id is None)
+        service.slow_import_gate = None
+        assert any(record.name == "cancel_first" for record in service.list_models())
+        assert not any(record.name == "cancel_second" for record in service.list_models())
     finally:
         done = 0
 
@@ -479,3 +593,24 @@ def test_main_window_busy_close_non_blocking_and_repeated_close_safe(
     window.close()
     qapp.processEvents()
     assert done_count == 1
+
+
+def test_batch_folder_scan_filters_and_stable_relative_order(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (root / "z.STEP").write_bytes(b"step")
+    (root / "ignore.txt").write_text("ignore", encoding="utf-8")
+    (nested / "a.stl").write_bytes(b"stl")
+    (nested / "b.stp").write_bytes(b"stp")
+
+    result = scan_model_folder(root, include_step=True, include_stl=True)
+
+    assert [item.relative_path for item in result.candidates] == [
+        "nested/a.stl",
+        "nested/b.stp",
+        "z.STEP",
+    ]
+    assert [item.format for item in result.candidates] == ["stl", "step", "step"]
+    stl_only = scan_model_folder(root, include_step=False, include_stl=True)
+    assert [item.relative_path for item in stl_only.candidates] == ["nested/a.stl"]

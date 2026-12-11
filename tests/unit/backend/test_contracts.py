@@ -52,7 +52,8 @@ def test_protocol_methods_and_signatures() -> None:
     assert {name for name in vars(ModelServicePort) if not name.startswith("_")} == {
         "import_model", "list_models", "get_model", "update_model", "delete_model",
         "resolve_model_path", "resolve_thumbnail_path", "set_thumbnail", "export_model",
-        "list_categories", "create_category", "list_tags",
+        "list_categories", "create_category", "rename_category", "delete_category",
+        "list_tags",
     }
     list_models = signature(ModelServicePort.list_models)
     assert list_models.parameters["query"].default == SearchQuery()

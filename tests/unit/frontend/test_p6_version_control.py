@@ -426,10 +426,18 @@ def test_shown_main_window_navigation_buttons_switch_default_modules(
             assert stack_handle is not None and library_handle is not None
             # Qt widget parenting alone misses the native window that can cover the bar.
             assert get_parent(int(library_handle.winId())) == int(stack_handle.winId())
-        assert window._toolbar.isVisible()
-        assert {"导入", "编辑", "删除", "导出", "刷新"} <= {
-            action.text() for action in window._toolbar.actions()
-        }
+        assert not window._toolbar.isVisible()
+        assert all(
+            button.isVisible()
+            for button in (
+                window._import_btn,
+                window._batch_import_btn,
+                window._refresh_btn,
+                window._edit_btn,
+                window._delete_btn,
+                window._export_btn,
+            )
+        )
 
         QTest.mouseClick(version_button, Qt.MouseButton.LeftButton)
         # Mock test explicitly injects MockVersionControlService (MainWindow no longer defaults to Mock)
@@ -445,7 +453,7 @@ def test_shown_main_window_navigation_buttons_switch_default_modules(
         QTest.mouseClick(library_button, Qt.MouseButton.LeftButton)
         assert window.active_module == "library"
         assert stack.currentWidget() is library_page
-        assert window._toolbar.isVisible()
+        assert not window._toolbar.isVisible()
     finally:
         window.begin_shutdown()
         _pump_until(lambda: window.is_shutdown)

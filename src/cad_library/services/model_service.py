@@ -18,6 +18,7 @@ from cad_library.repositories.records import Session, normalized_name
 
 _LOG = logging.getLogger(__name__)
 _FORMATS: dict[str, ModelFormat] = {".stp": "step", ".step": "step", ".stl": "stl"}
+_RESERVED_CATEGORY_NAMES = frozenset(("全部模型", "未分类"))
 
 
 def _timestamp() -> str:
@@ -172,9 +173,26 @@ class ModelService:
             return session.categories.list_all()
 
     def create_category(self, name: str) -> Category:
+        name = self._category_name(name)
         with self._database.transaction() as session:
             category = session.categories.create(name)
         return category
+
+    @staticmethod
+    def _category_name(name: str) -> str:
+        clean = normalized_name(name)
+        if clean in _RESERVED_CATEGORY_NAMES:
+            raise ValidationError("That category name is reserved.")
+        return clean
+
+    def rename_category(self, category_id: int, name: str) -> Category:
+        with self._database.transaction() as session:
+            category = session.categories.rename(category_id, self._category_name(name))
+        return category
+
+    def delete_category(self, category_id: int) -> None:
+        with self._database.transaction() as session:
+            session.categories.delete(category_id)
 
     def list_tags(self) -> list[str]:
         with self._database.connect() as session:
